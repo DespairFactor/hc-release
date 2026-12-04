@@ -104,37 +104,45 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
     """
-    Fetches user submissions via Arctic Shift using the dedicated user posts endpoint
-    with automatic pacing and retries to prevent backend timeouts.
+    Fetches user submissions via Arctic Shift using root endpoints (no /api/ prefix).
+    Includes retries and backoff to handle upstream timeouts.
     """
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
     }
 
-    url = f"https://arctic-shift.photon-reddit.com/api/users/{username}/posts?limit=15"
+    # Arctic Shift root routes without /api/
+    endpoints = [
+        f"https://arctic-shift.photon-reddit.com/users/{username}/posts?limit=15",
+        f"https://arctic-shift.photon-reddit.com/posts?author={username}&limit=15&sort=desc",
+    ]
+
     data = None
 
-    print(f"[*] Fetching user posts via Arctic Shift: {url}")
+    for url in endpoints:
+        print(f"[*] Fetching user posts via Arctic Shift: {url}")
+        for attempt in range(1, 4):
+            try:
+                resp = requests.get(url, headers=headers, timeout=30)
+                text = resp.text.strip()
 
-    for attempt in range(1, 4):
-        try:
-            resp = requests.get(url, headers=headers, timeout=30)
-            text = resp.text.strip()
+                if resp.status_code == 200 and text.startswith(("{", "[")):
+                    data = resp.json()
+                    break
+                elif "Timeout" in text or resp.status_code in (422, 429, 504):
+                    wait_time = attempt * 4
+                    print(f"[!] Arctic Shift throttled (Attempt {attempt}/3). Waiting {wait_time}s...")
+                    time.sleep(wait_time)
+                else:
+                    print(f"[!] Endpoint returned HTTP {resp.status_code}: {text[:100]}")
+                    break
+            except Exception as e:
+                print(f"[!] Request error on attempt {attempt}: {e}")
+                time.sleep(3)
 
-            if resp.status_code == 200 and text.startswith(("{", "[")):
-                data = resp.json()
-                break
-            elif "Timeout" in text or resp.status_code in (422, 429, 504):
-                wait_time = attempt * 4
-                print(f"[!] Arctic Shift throttled (Attempt {attempt}/3). Waiting {wait_time}s before retry...")
-                time.sleep(wait_time)
-            else:
-                print(f"[!] Arctic Shift returned HTTP {resp.status_code}: {text[:120]}")
-                break
-        except Exception as e:
-            print(f"[!] Request error on attempt {attempt}: {e}")
-            time.sleep(3)
+        if data:
+            break
 
     if not data:
         print("[!] Could not retrieve post list from Arctic Shift.")
@@ -279,7 +287,6 @@ def purge_expired_tracks(
     now = int(time.time())
     to_remove = []
 
-    # Map videoId to setVideoId for fast lookup
     vid_to_set_id = {t["videoId"]: t["setVideoId"] for t in current_tracks}
 
     for vid, added_time in list(track_added_dates.items()):
@@ -436,7 +443,7 @@ def main():
     elif direct_target:
         post_id_match = re.search(r"comments/([a-z0-9]+)", direct_target)
         submission_id = post_id_match.group(1) if post_id_match else direct_target.strip()
-        url = f"https://arctic-shift.photon-reddit.com/api/posts/{submission_id}"
+        url = f"https://arctic-shift.photon-reddit.com/posts/{submission_id}"
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         try:
             resp = requests.get(url, headers=headers, timeout=20)
