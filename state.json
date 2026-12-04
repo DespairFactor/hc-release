@@ -1,3 +1,6 @@
 {
-  "processed_post_ids": []
+  "processed_post_ids": ["abc123", "def456"],
+  "track_added_dates": {
+    "dQw4w9WgXcQ": 1733356800
+  }
 }
