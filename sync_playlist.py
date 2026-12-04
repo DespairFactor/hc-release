@@ -15,6 +15,9 @@ BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
 TARGET_USER = os.environ.get("REDDIT_USER", "sepdri").strip()
 TITLE_PREFIX = os.environ.get("TITLE_PREFIX", "new releases").strip().lower()
 
+# Expiration window: 365 days in seconds
+MAX_AGE_SECONDS = 365 * 24 * 60 * 60
+
 ALLOWED_FLAIRS = [
     f.strip().lower()
     for f in os.environ.get("ALLOWED_FLAIRS", "").split(",")
@@ -54,22 +57,37 @@ def init_ytmusic() -> YTMusic:
     return YTMusic(auth_path)
 
 
-def load_state() -> Set[str]:
-    """Reads processed post IDs from the local JSON tracker."""
+def load_state() -> Tuple[Set[str], Dict[str, int]]:
+    """
+    Reads processed post IDs and track insertion timestamps.
+    Returns: (processed_post_ids_set, track_added_dates_dict)
+    """
+    processed_ids = set()
+    track_added_dates = {}
+
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return set(data.get("processed_post_ids", []))
+                processed_ids = set(data.get("processed_post_ids", []))
+                track_added_dates = data.get("track_added_dates", {})
         except Exception as e:
             print(f"[!] Warning reading state.json: {e}")
-    return set()
+
+    return processed_ids, track_added_dates
 
 
-def save_state(processed_ids: Set[str]):
-    """Saves updated post IDs to the JSON tracker."""
+def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int]):
+    """Saves updated post IDs and track timestamps to the JSON tracker."""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"processed_post_ids": sorted(list(processed_ids))}, f, indent=2)
+        json.dump(
+            {
+                "processed_post_ids": sorted(list(processed_ids)),
+                "track_added_dates": track_added_dates,
+            },
+            f,
+            indent=2,
+        )
 
 
 def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
@@ -222,18 +240,64 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
     return entries
 
 
-def get_existing_video_ids(yt: YTMusic, playlist_id: str) -> Set[str]:
-    """Retrieves all current video IDs in the target playlist for deduplication."""
-    existing = set()
+def get_current_playlist_tracks(yt: YTMusic, playlist_id: str) -> List[Dict[str, str]]:
+    """
+    Fetches all items in the playlist with their videoId and setVideoId.
+    Returns: list of dicts: [{'videoId': ..., 'setVideoId': ...}]
+    """
+    tracks = []
     try:
         playlist = yt.get_playlist(playlist_id, limit=None)
         for item in playlist.get("tracks", []):
             vid = item.get("videoId")
-            if vid:
-                existing.add(vid)
+            set_vid = item.get("setVideoId")
+            if vid and set_vid:
+                tracks.append({"videoId": vid, "setVideoId": set_vid})
     except Exception as e:
-        print(f"[!] Warning reading playlist: {e}")
-    return existing
+        print(f"[!] Warning reading playlist tracks: {e}")
+    return tracks
+
+
+def purge_expired_tracks(
+    yt: YTMusic,
+    playlist_id: str,
+    current_tracks: List[Dict[str, str]],
+    track_added_dates: Dict[str, int],
+) -> List[Dict[str, str]]:
+    """
+    Identifies and removes tracks that have been in the playlist for >= 365 days.
+    Returns the updated current_tracks list.
+    """
+    now = int(time.time())
+    to_remove = []
+
+    # Map videoId to setVideoId for fast lookup
+    vid_to_set_id = {t["videoId"]: t["setVideoId"] for t in current_tracks}
+
+    for vid, added_time in list(track_added_dates.items()):
+        if now - added_time >= MAX_AGE_SECONDS:
+            if vid in vid_to_set_id:
+                to_remove.append({"videoId": vid, "setVideoId": vid_to_set_id[vid]})
+            del track_added_dates[vid]
+
+    if to_remove:
+        print(f"\n[*] Purging {len(to_remove)} track(s) older than 365 days...")
+        batch_size = 40
+        total_batches = (len(to_remove) + batch_size - 1) // batch_size
+
+        for b_idx in range(total_batches):
+            chunk = to_remove[b_idx * batch_size : (b_idx + 1) * batch_size]
+            print(f"  > Purging batch {b_idx + 1}/{total_batches} ({len(chunk)} tracks)...")
+            yt.remove_playlist_items(playlistId=playlist_id, videos=chunk)
+            time.sleep(1)
+
+        removed_vids = {item["videoId"] for item in to_remove}
+        current_tracks = [t for t in current_tracks if t["videoId"] not in removed_vids]
+        print("[✓] Expired tracks purged successfully.")
+    else:
+        print("[*] No tracks currently exceed the 365-day expiration window.")
+
+    return current_tracks
 
 
 def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
@@ -242,7 +306,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     target_artist = entry["artist"]
     target_title = entry["title"]
 
-    # 1. Search official albums and unpack all individual track video IDs
     try:
         album_results = yt.search(query=query, filter="albums", limit=5)
         for candidate in album_results:
@@ -263,7 +326,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     except Exception as e:
         print(f"    [!] Album lookup exception for '{query}': {e}")
 
-    # 2. Search multi-track playlists
     try:
         playlist_results = yt.search(query=f"{query}", filter="playlists", limit=5)
         for candidate in playlist_results:
@@ -282,7 +344,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     except Exception as e:
         print(f"    [!] Playlist search exception for '{query}': {e}")
 
-    # 3. Fallback: Search as a standalone song
     print(f"    [-] No multi-track album/playlist found for '{query}'. Attempting title track resolution...")
     return resolve_single_track(yt, entry)
 
@@ -336,12 +397,29 @@ def main():
         print("Error: Missing YTM_PLAYLIST_ID environment variable.")
         sys.exit(1)
 
-    processed_ids = load_state()
+    processed_ids, track_added_dates = load_state()
     direct_target = os.environ.get("REDDIT_TARGET", "").strip()
     raw_text = os.environ.get("RAW_INPUT_TEXT", "").strip()
 
-    posts_to_process = []
+    yt = init_ytmusic()
 
+    # 1. Fetch current playlist state
+    current_tracks = get_current_playlist_tracks(yt, PLAYLIST_ID)
+    print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
+
+    # Populate timestamps for any existing unrecorded tracks (initialized to now)
+    now = int(time.time())
+    for t in current_tracks:
+        vid = t["videoId"]
+        if vid not in track_added_dates:
+            track_added_dates[vid] = now
+
+    # 2. Evict any tracks older than 365 days
+    current_tracks = purge_expired_tracks(yt, PLAYLIST_ID, current_tracks, track_added_dates)
+    existing_video_ids = {t["videoId"] for t in current_tracks}
+
+    # 3. Collect posts to process
+    posts_to_process = []
     if raw_text:
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
     elif direct_target:
@@ -363,14 +441,10 @@ def main():
 
     if not posts_to_process:
         print(f"[*] No new matching posts from u/{TARGET_USER}.")
-        save_state(processed_ids)
+        save_state(processed_ids, track_added_dates)
         return
 
     print(f"[*] Found {len(posts_to_process)} qualifying post(s) to process.")
-
-    yt = init_ytmusic()
-    existing_ids = get_existing_video_ids(yt, PLAYLIST_ID)
-    print(f"[*] Base playlist contains {len(existing_ids)} tracks.")
 
     new_vids_total = []
 
@@ -394,31 +468,30 @@ def main():
                 continue
 
             for vid in vids:
-                if vid in existing_ids:
+                if vid in existing_video_ids:
                     print(f"    [=] Already present: {vid}")
                     continue
                 new_vids_total.append(vid)
-                existing_ids.add(vid)
+                existing_video_ids.add(vid)
+                track_added_dates[vid] = now  # Record addition time
 
         if post_id != "manual_text":
             processed_ids.add(post_id)
 
+    # 4. Append new tracks in batches of 40
     if new_vids_total:
         print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {PLAYLIST_ID}...")
-
-        # Chunk into batches of 40 tracks to prevent 401 payload drops
         batch_size = 40
         total_batches = (len(new_vids_total) + batch_size - 1) // batch_size
-        
+
         for batch_idx in range(total_batches):
             start = batch_idx * batch_size
             end = start + batch_size
             chunk = new_vids_total[start:end]
-            
+
             print(f"  > Batch {batch_idx + 1}/{total_batches}: Appending {len(chunk)} track(s)...")
             yt.add_playlist_items(playlistId=PLAYLIST_ID, videoIds=chunk, duplicates=False)
-            
-            # Short sleep between batches to avoid gateway throttling
+
             if batch_idx + 1 < total_batches:
                 time.sleep(1)
 
@@ -426,7 +499,7 @@ def main():
     else:
         print("\n[*] No new tracks passed validation and deduplication.")
 
-    save_state(processed_ids)
+    save_state(processed_ids, track_added_dates)
     print("[✓] state.json updated.")
 
 
