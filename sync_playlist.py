@@ -29,15 +29,17 @@ USER_AGENT = "reddit-release-sync/1.0"
 
 # Markers indicating a full release package rather than a standalone single
 RELEASE_MARKER_REGEX = re.compile(
-    r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
+    r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp|s/t|self\s*titled)\b",
     re.IGNORECASE,
 )
 
-# Tokens to strip when normalizing titles for fuzzy comparisons
+# Generic format words that often serve as the entire title in punk/hardcore
+GENERIC_FORMAT_TOKENS = {"lp", "ep", "demo", "st", "selftitled", "self titled", "album"}
+
 NOISE_TOKENS = [
     "full album", "full ep", "full demo", "full stream",
-    "album", "ep", "demo", "lp", "official audio", "official video",
-    "stream", "visualizer", "audio"
+    "official audio", "official video", "stream", "visualizer",
+    "audio", "4k", "hate5six"
 ]
 
 
@@ -58,10 +60,7 @@ def init_ytmusic() -> YTMusic:
 
 
 def load_state() -> Tuple[Set[str], Dict[str, int]]:
-    """
-    Reads processed post IDs and track insertion timestamps.
-    Returns: (processed_post_ids_set, track_added_dates_dict)
-    """
+    """Reads processed post IDs and track insertion timestamps."""
     processed_ids = set()
     track_added_dates = {}
 
@@ -103,10 +102,7 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """
-    Fetches user submissions via Arctic Shift's official /api/posts/search endpoint.
-    Scopes the query to r/Hardcore and requests explicit fields to prevent database timeouts.
-    """
+    """Fetches user submissions via Arctic Shift's official /api/posts/search endpoint."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -175,11 +171,12 @@ def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, 
     return posts
 
 
-# ------------------ VALIDATION & MATCH SCORING ------------------
+# ------------------ HIGH-PRECISION MATCH SCORING ------------------
 
 def clean_text(text: str) -> str:
-    """Normalizes string for comparison: strips noise tokens, punctuation, and extra spaces."""
+    """Normalizes string for comparison: strips noise tokens, years, punctuation, and extra spaces."""
     s = text.lower()
+    s = re.sub(r"\b(19\d\d|20\d\d)\b", "", s)
     for token in NOISE_TOKENS:
         s = re.sub(rf"\b{re.escape(token)}\b", "", s)
     s = re.sub(r"[^\w\s]", "", s)
@@ -187,12 +184,22 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
-    """Calculates Levenshtein-like ratio using difflib."""
+    """Computes precise sequence similarity with safeguards against short substring leaks."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
-    if c_a == c_b or c_a in c_b or c_b in c_a:
+    if c_a == c_b:
         return 1.0
+
+    if min(len(c_a), len(c_b)) < 5:
+        return SequenceMatcher(None, c_a, c_b).ratio()
+
+    if c_a in c_b or c_b in c_a:
+        len_ratio = min(len(c_a), len(c_b)) / max(len(c_a), len(c_b))
+        if len_ratio >= 0.70:
+            return 1.0
+        return max(0.80, len_ratio)
+
     return SequenceMatcher(None, c_a, c_b).ratio()
 
 
@@ -204,38 +211,55 @@ def split_artist_title(raw_str: str) -> Tuple[str, str]:
     return "", raw_str.strip()
 
 
-def clean_release_title(title_str: str) -> str:
-    """Strips release tags, markdown escape backslashes, quotes, and trailing noise."""
-    t = re.sub(r"\[.*?\]|\(.*?\)", "", title_str)
-    t = t.replace("\\", "").replace('"', "").replace("'", "")
-    t = re.sub(
-        r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
-        "",
-        t,
-        flags=re.IGNORECASE,
-    )
-    return re.sub(r"\s+", " ", t).strip()
+def parse_duration_seconds(duration_str: Optional[str]) -> int:
+    """Converts duration strings like '32:15' or '1:02:10' into total seconds."""
+    if not duration_str:
+        return 0
+    parts = duration_str.strip().split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return 0
+    return 0
 
 
 def score_candidate(
     expected_artist: str,
     expected_title: str,
     candidate_artists: List[str],
-    candidate_title: str
+    candidate_title: str,
+    is_self_titled: bool = False
 ) -> Tuple[float, float]:
-    """Returns (artist_score, title_score) from 0.0 to 1.0."""
+    """Returns strict (artist_score, title_score) from 0.0 to 1.0."""
     best_artist_score = 0.0
     for cand_art in candidate_artists:
         score = similarity_ratio(expected_artist, cand_art)
         if score > best_artist_score:
             best_artist_score = score
 
-    title_score = similarity_ratio(expected_title, candidate_title)
+    # If the release is self-titled/LP, matching candidate_title to artist name gives 1.0
+    if is_self_titled:
+        title_to_artist = similarity_ratio(expected_artist, candidate_title)
+        direct_title = similarity_ratio(expected_title, candidate_title)
+        cand_clean = clean_text(candidate_title)
+        if cand_clean in GENERIC_FORMAT_TOKENS or not cand_clean:
+            title_score = 0.95
+        else:
+            title_score = max(title_to_artist, direct_title)
+    else:
+        title_score = similarity_ratio(expected_title, candidate_title)
+
     return best_artist_score, title_score
 
 
 def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
-    """Parses lines into release entries, rigorously stripping release markers and escape chars."""
+    """
+    Parses lines into release entries. Handles generic titles ('LP', 'EP', 'Demo', 'LP 2026')
+    by identifying self-titled releases rather than wiping the title to empty.
+    """
     entries = []
     line_pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<content>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)$",
@@ -259,8 +283,36 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
         artist, raw_title = split_artist_title(content)
 
         artist_clean = artist.replace("\\", "").strip()
-        clean_title = clean_release_title(raw_title)
 
+        # Extract year if present
+        year_match = re.search(r"\b(20\d\d|19\d\d)\b", raw_title)
+        release_year = year_match.group(1) if year_match else ""
+
+        # Strip brackets, quotes, escapes
+        t = re.sub(r"\[.*?\]|\(.*?\)", "", raw_title)
+        t = t.replace("\\", "").replace('"', "").replace("'", "").strip()
+
+        # Check if the title is purely a format indicator (e.g., 'LP', 'EP 2026', 'Demo', 'S/T')
+        test_norm = clean_text(t)
+        is_self_titled = False
+
+        if not test_norm or test_norm in GENERIC_FORMAT_TOKENS or test_norm == clean_text(artist_clean):
+            is_self_titled = True
+            clean_title = artist_clean  # Default title matches artist
+        else:
+            # Strip trailing release descriptors only if other title text exists
+            scrubbed = re.sub(
+                r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
+                "",
+                t,
+                flags=re.IGNORECASE,
+            )
+            scrubbed = re.sub(r"\s+", " ", scrubbed).strip()
+            clean_title = scrubbed if scrubbed else artist_clean
+            if clean_title == artist_clean:
+                is_self_titled = True
+
+        # Build search query variants
         clean_query = f"{artist_clean} - {clean_title}" if artist_clean else clean_title
         clean_query = re.sub(r"\s+", " ", clean_query).strip()
 
@@ -268,18 +320,18 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
             "raw": content,
             "artist": artist_clean,
             "title": clean_title,
+            "raw_title": raw_title,
+            "year": release_year,
             "query": clean_query,
             "is_release": is_release,
+            "is_self_titled": is_self_titled,
         })
 
     return entries
 
 
 def get_current_playlist_tracks(yt: YTMusic, playlist_id: str) -> List[Dict[str, str]]:
-    """
-    Fetches all items in the playlist with their videoId and setVideoId.
-    Returns: list of dicts: [{'videoId': ..., 'setVideoId': ...}]
-    """
+    """Fetches all items in the playlist with their videoId and setVideoId."""
     tracks = []
     try:
         playlist = yt.get_playlist(playlist_id, limit=None)
@@ -299,10 +351,7 @@ def purge_expired_tracks(
     current_tracks: List[Dict[str, str]],
     track_added_dates: Dict[str, int],
 ) -> List[Dict[str, str]]:
-    """
-    Identifies and removes tracks that have been in the playlist for >= 365 days.
-    Returns the updated current_tracks list.
-    """
+    """Identifies and removes tracks that have been in the playlist for >= 365 days."""
     now = int(time.time())
     to_remove = []
 
@@ -335,30 +384,55 @@ def purge_expired_tracks(
 
 
 def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """Last resort: searches specifically for a full-album stream video upload."""
+    """
+    Last resort: searches specifically for a full-album stream video upload.
+    Enforces a strict minimum runtime (>= 600 seconds / 10 minutes) to avoid single songs or short clips.
+    """
     target_artist = entry["artist"]
     target_title = entry["title"]
+    year = entry.get("year", "")
+    is_self_titled = entry.get("is_self_titled", False)
+
     queries = [
         f"{target_artist} {target_title} full album",
         f"{target_artist} {target_title} full ep",
         f"{target_artist} {target_title} full stream",
+        f"{target_artist} full album",
     ]
+    if year:
+        queries.insert(0, f"{target_artist} {year} full stream")
+        queries.insert(1, f"{target_artist} {target_title} {year} full album")
 
+    seen_vids = set()
     for q in queries:
         try:
             video_results = yt.search(query=q, filter="videos", limit=5)
             for candidate in video_results:
+                vid = candidate.get("videoId")
+                if not vid or vid in seen_vids:
+                    continue
+                seen_vids.add(vid)
+
                 cand_title = candidate.get("title", "")
                 cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
-                art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
+                duration_str = candidate.get("duration")
+                duration_sec = parse_duration_seconds(duration_str)
+
+                # Full stream uploads for EPs/LPs in hardcore are >= 10 mins (600s)
+                if duration_sec < 600:
+                    continue
+
+                art_score, tit_score = score_candidate(
+                    target_artist, target_title, cand_artists, cand_title, is_self_titled
+                )
                 combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-                # Confirm it looks like a valid full release stream for this band
-                if (art_score >= 0.60 and tit_score >= 0.50) or combined_score >= 0.60:
-                    vid = candidate.get("videoId")
-                    if vid:
-                        print(f"    [Stream Fallback OK] '{cand_title}' -> https://youtu.be/{vid}")
-                        return [vid]
+                # Must strongly match the artist name and contain full release identifiers
+                if (art_score >= 0.85 and (tit_score >= 0.70 or "full" in cand_title.lower())) or combined_score >= 0.80:
+                    print(f"    [Stream Fallback OK] '{cand_title}' ({duration_str}) -> https://youtu.be/{vid}")
+                    return [vid]
+                else:
+                    print(f"    [!] Rejected Stream Candidate: '{cand_title}' (Art: {art_score:.2f}, Tit: {tit_score:.2f}, Dur: {duration_str})")
         except Exception as e:
             print(f"    [!] Full stream search exception for '{q}': {e}")
 
@@ -375,22 +449,42 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     """
     target_artist = entry["artist"]
     target_title = entry["title"]
+    year = entry.get("year", "")
+    is_self_titled = entry.get("is_self_titled", False)
 
     queries_to_try = [
         f"{target_artist} {target_title}".strip(),
         entry["query"],
+        target_artist,
     ]
+    if year:
+        queries_to_try.insert(0, f"{target_artist} {year}".strip())
+        queries_to_try.insert(1, f"{target_artist} {target_title} {year}".strip())
+    if is_self_titled:
+        queries_to_try.append(f"{target_artist} LP")
+        queries_to_try.append(f"{target_artist} EP")
+
+    # De-duplicate queries preserving order
+    seen_q = set()
+    deduped_queries = []
+    for q in queries_to_try:
+        if q not in seen_q:
+            seen_q.add(q)
+            deduped_queries.append(q)
 
     # 1. Search official albums
-    for q in queries_to_try:
+    for q in deduped_queries:
         try:
-            album_results = yt.search(query=q, filter="albums", limit=5)
+            album_results = yt.search(query=q, filter="albums", limit=6)
             for candidate in album_results:
                 cand_title = candidate.get("title", "")
                 cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
-                art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
+                art_score, tit_score = score_candidate(
+                    target_artist, target_title, cand_artists, cand_title, is_self_titled
+                )
 
-                if (art_score >= 0.65 or not target_artist) and (tit_score >= 0.50 or target_title.lower() in cand_title.lower()):
+                # High-precision threshold: artist >= 0.85, title >= 0.80 (or self-titled match)
+                if (art_score >= 0.85 or not target_artist) and (tit_score >= 0.80 or (is_self_titled and tit_score >= 0.70)):
                     browse_id = candidate.get("browseId")
                     album_details = yt.get_album(browse_id)
                     tracks = album_details.get("tracks", [])
@@ -404,14 +498,14 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
             print(f"    [!] Album lookup exception for '{q}': {e}")
 
     # 2. Search multi-track playlists
-    for q in queries_to_try:
+    for q in deduped_queries:
         try:
             playlist_results = yt.search(query=q, filter="playlists", limit=5)
             for candidate in playlist_results:
                 cand_title = candidate.get("title", "")
                 combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-                if combined_score >= 0.55:
+                if combined_score >= 0.75 or (is_self_titled and similarity_ratio(target_artist, cand_title) >= 0.80):
                     browse_id = candidate.get("browseId")
                     if browse_id:
                         pl_data = yt.get_playlist(browse_id, limit=None)
@@ -439,15 +533,16 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     query = entry["query"]
     target_artist = entry["artist"]
     target_title = entry["title"]
+    is_self_titled = entry.get("is_self_titled", False)
 
     # 1. Search 'songs'
-    song_results = yt.search(query=query, filter="songs", limit=3)
+    song_results = yt.search(query=query, filter="songs", limit=5)
     for candidate in song_results:
         cand_title = candidate.get("title", "")
         cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
-        art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
+        art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title, is_self_titled)
 
-        if (art_score >= 0.70 or not target_artist) and tit_score >= 0.65:
+        if (art_score >= 0.85 or not target_artist) and tit_score >= 0.80:
             vid = candidate.get("videoId")
             if vid:
                 print(f"    [Song Match OK] '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
@@ -456,7 +551,7 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
             print(f"    [!] Rejected Song: '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
 
     # 2. Search standalone 'videos' (ignoring continuous full-album rips)
-    video_results = yt.search(query=query, filter="videos", limit=3)
+    video_results = yt.search(query=query, filter="videos", limit=5)
     for candidate in video_results:
         cand_title = candidate.get("title", "")
         if RELEASE_MARKER_REGEX.search(cand_title):
@@ -464,10 +559,10 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
             continue
 
         cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
-        art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
+        art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title, is_self_titled)
         combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-        if (art_score >= 0.65 and tit_score >= 0.60) or combined_score >= 0.65:
+        if (art_score >= 0.85 and tit_score >= 0.75) or combined_score >= 0.85:
             vid = candidate.get("videoId")
             if vid:
                 print(f"    [Video Match OK] '{cand_title}' (Score: {max(art_score, combined_score):.2f})")
