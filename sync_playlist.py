@@ -77,15 +77,29 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
     return title_lower.startswith(TITLE_PREFIX)
 
 
-def fetch_user_posts_arctic_shift(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """Fetches user submissions via Arctic Shift using the verified posts_search query format."""
+def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
+    """
+    Fetches user submissions exclusively via Arctic Shift.
+    """
     url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_search&author={username}&limit=15&sort=desc"
-    headers = {"User-Agent": USER_AGENT}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
     print(f"[*] Fetching feed via Arctic Shift: {url}")
     try:
         resp = requests.get(url, headers=headers, timeout=25)
-        resp.raise_for_status()
+        text = resp.text.strip()
+        if resp.status_code != 200:
+            print(f"[!] Arctic Shift returned HTTP {resp.status_code}: {text[:150]}")
+            return []
+        
+        if not text.startswith(("{", "[")):
+            print(f"[!] Arctic Shift returned non-JSON body: {text[:150]}")
+            return []
+            
         data = resp.json()
     except Exception as e:
         print(f"[!] Arctic Shift fetch failed: {e}")
@@ -127,7 +141,7 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
-    """Calculates Levenshtein-like ratio using difflib."""
+    """Calculates similarity ratio using difflib."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
@@ -326,13 +340,18 @@ def main():
         post_id_match = re.search(r"comments/([a-z0-9]+)", direct_target)
         submission_id = post_id_match.group(1) if post_id_match else direct_target.strip()
         url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_ids&ids={submission_id}"
-        resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20).json()
-        sub_list = resp.get("data", [])
-        if sub_list:
-            p = sub_list[0]
-            posts_to_process.append((p.get("id"), p.get("title", ""), p.get("selftext", "")))
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+            if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
+                sub_list = resp.json().get("data", [])
+                if sub_list:
+                    p = sub_list[0]
+                    posts_to_process.append((p.get("id"), p.get("title", ""), p.get("selftext", "")))
+        except Exception as e:
+            print(f"[!] Direct post lookup failed: {e}")
     else:
-        posts_to_process = fetch_user_posts_arctic_shift(TARGET_USER, processed_ids)
+        posts_to_process = fetch_user_posts(TARGET_USER, processed_ids)
 
     if not posts_to_process:
         print(f"[*] No new matching posts from u/{TARGET_USER}.")
