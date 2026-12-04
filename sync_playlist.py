@@ -78,11 +78,8 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 
 def fetch_user_posts_arctic_shift(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """
-    Fetches user submissions via Arctic Shift API.
-    Bypasses Reddit's Fastly cloud IP block on GitHub Actions runners without requiring API keys.
-    """
-    url = f"https://arctic-shift.photon-reddit.com/api/posts/search?author={username}&limit=25"
+    """Fetches user submissions via Arctic Shift using the verified posts_search query format."""
+    url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_search&author={username}&limit=15&sort=desc"
     headers = {"User-Agent": USER_AGENT}
 
     print(f"[*] Fetching feed via Arctic Shift: {url}")
@@ -191,7 +188,7 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
         is_release = bool(RELEASE_MARKER_REGEX.search(cleaned))
         artist, raw_title = split_artist_title(content)
 
-        # Remove bracketed labels (e.g., [Album], (EP)) for clean search query
+        # Remove bracketed labels (e.g., [Album], (EP)) for a clean search query
         clean_title = re.sub(r"\[.*?\]|\(.*?\)", "", raw_title)
         clean_query = f"{artist} - {clean_title}" if artist else clean_title
         clean_query = re.sub(r"\s+", " ", clean_query).strip()
@@ -326,10 +323,9 @@ def main():
     if raw_text:
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
     elif direct_target:
-        # Fetch individual submission by ID from Arctic Shift
         post_id_match = re.search(r"comments/([a-z0-9]+)", direct_target)
         submission_id = post_id_match.group(1) if post_id_match else direct_target.strip()
-        url = f"https://arctic-shift.photon-reddit.com/api/posts/ids?ids={submission_id}"
+        url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_ids&ids={submission_id}"
         resp = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20).json()
         sub_list = resp.get("data", [])
         if sub_list:
