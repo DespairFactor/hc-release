@@ -1,0 +1,39 @@
+name: Append Reddit Tracks to YouTube Playlist
+
+on:
+  workflow_dispatch:
+    inputs:
+      reddit_target:
+        description: 'Reddit Post URL or Submission ID'
+        required: false
+        type: string
+      raw_text:
+        description: 'Raw Post Text (Fallback if Reddit blocks IP)'
+        required: false
+        type: string
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install ytmusicapi requests
+
+      - name: Run Track Sync
+        env:
+          YTM_OAUTH_JSON: ${{ secrets.YTM_OAUTH_JSON }}
+          YTM_PLAYLIST_ID: ${{ secrets.YTM_PLAYLIST_ID }}
+          REDDIT_TARGET: ${{ inputs.reddit_target }}
+          RAW_INPUT_TEXT: ${{ inputs.raw_text }}
+        run: |
+          python sync_playlist.py
