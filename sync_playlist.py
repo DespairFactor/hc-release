@@ -79,30 +79,35 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
     """
-    Fetches user submissions exclusively via Arctic Shift.
+    Fetches user submissions exclusively via Arctic Shift's JSON API endpoints.
     """
-    url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_search&author={username}&limit=15&sort=desc"
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "application/json",
     }
 
-    print(f"[*] Fetching feed via Arctic Shift: {url}")
-    try:
-        resp = requests.get(url, headers=headers, timeout=25)
-        text = resp.text.strip()
-        if resp.status_code != 200:
-            print(f"[!] Arctic Shift returned HTTP {resp.status_code}: {text[:150]}")
-            return []
-        
-        if not text.startswith(("{", "[")):
-            print(f"[!] Arctic Shift returned non-JSON body: {text[:150]}")
-            return []
-            
-        data = resp.json()
-    except Exception as e:
-        print(f"[!] Arctic Shift fetch failed: {e}")
+    # API endpoints (subdomain API host and root /api/ path)
+    endpoints = [
+        f"https://api.arctic-shift.photon-reddit.com/posts/search?author={username}&limit=15&sort=desc",
+        f"https://arctic-shift.photon-reddit.com/api/posts/search?author={username}&limit=15&sort=desc",
+    ]
+
+    data = None
+    for url in endpoints:
+        print(f"[*] Fetching feed via Arctic Shift API: {url}")
+        try:
+            resp = requests.get(url, headers=headers, timeout=25)
+            text = resp.text.strip()
+            if resp.status_code == 200 and text.startswith(("{", "[")):
+                data = resp.json()
+                break
+            else:
+                print(f"[!] Endpoint returned HTTP {resp.status_code} or non-JSON: {text[:100]}")
+        except Exception as e:
+            print(f"[!] Request error on {url}: {e}")
+
+    if not data:
+        print("[!] Arctic Shift API did not return a valid JSON payload.")
         return []
 
     posts = []
@@ -339,7 +344,7 @@ def main():
     elif direct_target:
         post_id_match = re.search(r"comments/([a-z0-9]+)", direct_target)
         submission_id = post_id_match.group(1) if post_id_match else direct_target.strip()
-        url = f"https://arctic-shift.photon-reddit.com/search?fun=posts_ids&ids={submission_id}"
+        url = f"https://api.arctic-shift.photon-reddit.com/posts/ids?ids={submission_id}"
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         try:
             resp = requests.get(url, headers=headers, timeout=20)
