@@ -27,7 +27,7 @@ ALLOWED_FLAIRS = [
 STATE_FILE = "state.json"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
-# Markers indicating an album/EP/demo package rather than a single track
+# Markers indicating an album/EP/demo package rather than a standalone single
 RELEASE_MARKER_REGEX = re.compile(
     r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
     re.IGNORECASE,
@@ -45,7 +45,7 @@ def init_ytmusic() -> YTMusic:
     """Instantiates YTMusic client with optional Brand Account user ID context."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
-    
+
     auth_path = "oauth_runner.json"
     with open(auth_path, "w", encoding="utf-8") as f:
         f.write(OAUTH_CONTENT)
@@ -53,7 +53,7 @@ def init_ytmusic() -> YTMusic:
     if BRAND_USER_ID:
         print(f"[*] Initializing YTMusic under Brand Account context: {BRAND_USER_ID}")
         return YTMusic(auth_path, user=BRAND_USER_ID)
-    
+
     return YTMusic(auth_path)
 
 
@@ -103,33 +103,41 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """Fetches user submissions via Arctic Shift API."""
+    """
+    Fetches user submissions via Arctic Shift using the dedicated user posts endpoint
+    with automatic pacing and retries to prevent backend timeouts.
+    """
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
     }
 
-    endpoints = [
-        f"https://api.arctic-shift.photon-reddit.com/posts/search?author={username}&limit=15&sort=desc",
-        f"https://arctic-shift.photon-reddit.com/api/posts/search?author={username}&limit=15&sort=desc",
-    ]
-
+    url = f"https://arctic-shift.photon-reddit.com/api/users/{username}/posts?limit=15"
     data = None
-    for url in endpoints:
-        print(f"[*] Fetching feed via Arctic Shift API: {url}")
+
+    print(f"[*] Fetching user posts via Arctic Shift: {url}")
+
+    for attempt in range(1, 4):
         try:
-            resp = requests.get(url, headers=headers, timeout=25)
+            resp = requests.get(url, headers=headers, timeout=30)
             text = resp.text.strip()
+
             if resp.status_code == 200 and text.startswith(("{", "[")):
                 data = resp.json()
                 break
+            elif "Timeout" in text or resp.status_code in (422, 429, 504):
+                wait_time = attempt * 4
+                print(f"[!] Arctic Shift throttled (Attempt {attempt}/3). Waiting {wait_time}s before retry...")
+                time.sleep(wait_time)
             else:
-                print(f"[!] Endpoint returned HTTP {resp.status_code} or non-JSON: {text[:100]}")
+                print(f"[!] Arctic Shift returned HTTP {resp.status_code}: {text[:120]}")
+                break
         except Exception as e:
-            print(f"[!] Request error on {url}: {e}")
+            print(f"[!] Request error on attempt {attempt}: {e}")
+            time.sleep(3)
 
     if not data:
-        print("[!] Arctic Shift API did not return a valid JSON payload.")
+        print("[!] Could not retrieve post list from Arctic Shift.")
         return []
 
     posts = []
@@ -167,7 +175,7 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
-    """Calculates similarity ratio using difflib."""
+    """Calculates Levenshtein-like ratio using difflib."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
@@ -306,6 +314,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     target_artist = entry["artist"]
     target_title = entry["title"]
 
+    # 1. Search official albums and unpack all individual track video IDs
     try:
         album_results = yt.search(query=query, filter="albums", limit=5)
         for candidate in album_results:
@@ -326,12 +335,13 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     except Exception as e:
         print(f"    [!] Album lookup exception for '{query}': {e}")
 
+    # 2. Search multi-track playlists
     try:
         playlist_results = yt.search(query=f"{query}", filter="playlists", limit=5)
         for candidate in playlist_results:
             cand_title = candidate.get("title", "")
             combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
-            
+
             if combined_score >= 0.55:
                 browse_id = candidate.get("browseId")
                 if browse_id:
@@ -344,6 +354,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     except Exception as e:
         print(f"    [!] Playlist search exception for '{query}': {e}")
 
+    # 3. Fallback: Search as a standalone song
     print(f"    [-] No multi-track album/playlist found for '{query}'. Attempting title track resolution...")
     return resolve_single_track(yt, entry)
 
@@ -407,7 +418,7 @@ def main():
     current_tracks = get_current_playlist_tracks(yt, PLAYLIST_ID)
     print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
 
-    # Populate timestamps for any existing unrecorded tracks (initialized to now)
+    # Populate timestamps for existing unrecorded tracks (initialized to current time)
     now = int(time.time())
     for t in current_tracks:
         vid = t["videoId"]
@@ -425,14 +436,13 @@ def main():
     elif direct_target:
         post_id_match = re.search(r"comments/([a-z0-9]+)", direct_target)
         submission_id = post_id_match.group(1) if post_id_match else direct_target.strip()
-        url = f"https://api.arctic-shift.photon-reddit.com/posts/ids?ids={submission_id}"
+        url = f"https://arctic-shift.photon-reddit.com/api/posts/{submission_id}"
         headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
         try:
             resp = requests.get(url, headers=headers, timeout=20)
             if resp.status_code == 200 and resp.text.strip().startswith(("{", "[")):
-                sub_list = resp.json().get("data", [])
-                if sub_list:
-                    p = sub_list[0]
+                p = resp.json().get("data", {})
+                if p:
                     posts_to_process.append((p.get("id"), p.get("title", ""), p.get("selftext", "")))
         except Exception as e:
             print(f"[!] Direct post lookup failed: {e}")
@@ -473,7 +483,7 @@ def main():
                     continue
                 new_vids_total.append(vid)
                 existing_video_ids.add(vid)
-                track_added_dates[vid] = now  # Record addition time
+                track_added_dates[vid] = now
 
         if post_id != "manual_text":
             processed_ids.add(post_id)
