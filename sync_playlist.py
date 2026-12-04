@@ -33,7 +33,6 @@ RELEASE_MARKER_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-# Generic format words that often serve as the entire title in punk/hardcore
 GENERIC_FORMAT_TOKENS = {"lp", "ep", "demo", "st", "selftitled", "self titled", "album"}
 
 NOISE_TOKENS = [
@@ -44,7 +43,7 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Instantiates YTMusic client with optional Brand Account user ID context."""
+    """Instantiates YTMusic client with Brand Account support."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
@@ -184,7 +183,7 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
-    """Computes precise sequence similarity with safeguards against short substring leaks."""
+    """Computes sequence similarity with strict safeguards against short substring leaks."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
@@ -240,7 +239,6 @@ def score_candidate(
         if score > best_artist_score:
             best_artist_score = score
 
-    # If the release is self-titled/LP, matching candidate_title to artist name gives 1.0
     if is_self_titled:
         title_to_artist = similarity_ratio(expected_artist, candidate_title)
         direct_title = similarity_ratio(expected_title, candidate_title)
@@ -256,10 +254,7 @@ def score_candidate(
 
 
 def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
-    """
-    Parses lines into release entries. Handles generic titles ('LP', 'EP', 'Demo', 'LP 2026')
-    by identifying self-titled releases rather than wiping the title to empty.
-    """
+    """Parses lines into release entries with self-titled and format awareness."""
     entries = []
     line_pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<content>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)$",
@@ -281,26 +276,21 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
 
         is_release = bool(RELEASE_MARKER_REGEX.search(cleaned))
         artist, raw_title = split_artist_title(content)
-
         artist_clean = artist.replace("\\", "").strip()
 
-        # Extract year if present
         year_match = re.search(r"\b(20\d\d|19\d\d)\b", raw_title)
         release_year = year_match.group(1) if year_match else ""
 
-        # Strip brackets, quotes, escapes
         t = re.sub(r"\[.*?\]|\(.*?\)", "", raw_title)
         t = t.replace("\\", "").replace('"', "").replace("'", "").strip()
 
-        # Check if the title is purely a format indicator (e.g., 'LP', 'EP 2026', 'Demo', 'S/T')
         test_norm = clean_text(t)
         is_self_titled = False
 
         if not test_norm or test_norm in GENERIC_FORMAT_TOKENS or test_norm == clean_text(artist_clean):
             is_self_titled = True
-            clean_title = artist_clean  # Default title matches artist
+            clean_title = artist_clean
         else:
-            # Strip trailing release descriptors only if other title text exists
             scrubbed = re.sub(
                 r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
                 "",
@@ -312,7 +302,6 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
             if clean_title == artist_clean:
                 is_self_titled = True
 
-        # Build search query variants
         clean_query = f"{artist_clean} - {clean_title}" if artist_clean else clean_title
         clean_query = re.sub(r"\s+", " ", clean_query).strip()
 
@@ -384,10 +373,7 @@ def purge_expired_tracks(
 
 
 def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """
-    Last resort: searches specifically for a full-album stream video upload.
-    Enforces a strict minimum runtime (>= 600 seconds / 10 minutes) to avoid single songs or short clips.
-    """
+    """Last resort: searches specifically for a full-album stream video upload (>= 10 min)."""
     target_artist = entry["artist"]
     target_title = entry["title"]
     year = entry.get("year", "")
@@ -418,7 +404,6 @@ def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                 duration_str = candidate.get("duration")
                 duration_sec = parse_duration_seconds(duration_str)
 
-                # Full stream uploads for EPs/LPs in hardcore are >= 10 mins (600s)
                 if duration_sec < 600:
                     continue
 
@@ -427,7 +412,6 @@ def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                 )
                 combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-                # Must strongly match the artist name and contain full release identifiers
                 if (art_score >= 0.85 and (tit_score >= 0.70 or "full" in cand_title.lower())) or combined_score >= 0.80:
                     print(f"    [Stream Fallback OK] '{cand_title}' ({duration_str}) -> https://youtu.be/{vid}")
                     return [vid]
@@ -443,7 +427,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     """
     Resolution hierarchy:
       1. Official album multi-track unpacking (OLAK5uy_...)
-      2. Multi-track community playlists (2-30 tracks)
+      2. Multi-track community playlists (2-30 tracks, STRICT artist check)
       3. Standalone individual song/video resolution
       4. Single continuous full-album stream video (ONLY if individual songs are missing)
     """
@@ -464,7 +448,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         queries_to_try.append(f"{target_artist} LP")
         queries_to_try.append(f"{target_artist} EP")
 
-    # De-duplicate queries preserving order
     seen_q = set()
     deduped_queries = []
     for q in queries_to_try:
@@ -483,7 +466,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                     target_artist, target_title, cand_artists, cand_title, is_self_titled
                 )
 
-                # High-precision threshold: artist >= 0.85, title >= 0.80 (or self-titled match)
                 if (art_score >= 0.85 or not target_artist) and (tit_score >= 0.80 or (is_self_titled and tit_score >= 0.70)):
                     browse_id = candidate.get("browseId")
                     album_details = yt.get_album(browse_id)
@@ -497,23 +479,46 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         except Exception as e:
             print(f"    [!] Album lookup exception for '{q}': {e}")
 
-    # 2. Search multi-track playlists
+    # 2. Search multi-track playlists with STRICT artist validation on inner tracks
     for q in deduped_queries:
         try:
             playlist_results = yt.search(query=q, filter="playlists", limit=5)
             for candidate in playlist_results:
                 cand_title = candidate.get("title", "")
+                cand_author = candidate.get("author", "")
                 combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-                if combined_score >= 0.75 or (is_self_titled and similarity_ratio(target_artist, cand_title) >= 0.80):
-                    browse_id = candidate.get("browseId")
-                    if browse_id:
-                        pl_data = yt.get_playlist(browse_id, limit=None)
-                        tracks = pl_data.get("tracks", [])
-                        video_ids = [t["videoId"] for t in tracks if t.get("videoId")]
-                        if 2 <= len(video_ids) <= 30:
-                            print(f"    [Playlist Match OK] '{cand_title}' -> {len(video_ids)} individual tracks")
-                            return video_ids
+                # Reject obvious false positive playlist names
+                if combined_score < 0.75 and not (is_self_titled and similarity_ratio(target_artist, cand_title) >= 0.80):
+                    continue
+
+                browse_id = candidate.get("browseId")
+                if not browse_id:
+                    continue
+
+                pl_data = yt.get_playlist(browse_id, limit=None)
+                tracks = pl_data.get("tracks", [])
+                if not (2 <= len(tracks) <= 30):
+                    continue
+
+                # Verify artist on the tracks inside the playlist to prevent user-compilation contamination
+                matching_tracks = 0
+                for tr in tracks[:4]:
+                    tr_artists = [a.get("name", "") for a in tr.get("artists", [])]
+                    for art in tr_artists:
+                        if similarity_ratio(target_artist, art) >= 0.80:
+                            matching_tracks += 1
+                            break
+
+                # If the author matches OR at least half the inspected tracks match the target artist
+                author_matches = similarity_ratio(target_artist, cand_author) >= 0.80
+                if author_matches or matching_tracks >= min(2, len(tracks)):
+                    video_ids = [t["videoId"] for t in tracks if t.get("videoId")]
+                    if video_ids:
+                        print(f"    [Playlist Match OK] '{cand_title}' (Verified Artist) -> {len(video_ids)} individual tracks")
+                        return video_ids
+                else:
+                    print(f"    [!] Rejected Playlist (Artist Mismatch inside tracks): '{cand_title}'")
         except Exception as e:
             print(f"    [!] Playlist search exception for '{q}': {e}")
 
@@ -535,7 +540,6 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     target_title = entry["title"]
     is_self_titled = entry.get("is_self_titled", False)
 
-    # 1. Search 'songs'
     song_results = yt.search(query=query, filter="songs", limit=5)
     for candidate in song_results:
         cand_title = candidate.get("title", "")
@@ -550,7 +554,6 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         else:
             print(f"    [!] Rejected Song: '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
 
-    # 2. Search standalone 'videos' (ignoring continuous full-album rips)
     video_results = yt.search(query=query, filter="videos", limit=5)
     for candidate in video_results:
         cand_title = candidate.get("title", "")
@@ -590,7 +593,6 @@ def main():
     current_tracks = get_current_playlist_tracks(yt, PLAYLIST_ID)
     print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
 
-    # Populate timestamps for existing unrecorded tracks (initialized to current time)
     now = int(time.time())
     for t in current_tracks:
         vid = t["videoId"]
@@ -661,7 +663,7 @@ def main():
         if post_id != "manual_text":
             processed_ids.add(post_id)
 
-    # 4. Append new tracks in batches of 40
+    # 4. Append new tracks in batches of 40 with retry on token/network hiccups
     if new_vids_total:
         print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {PLAYLIST_ID}...")
         batch_size = 40
