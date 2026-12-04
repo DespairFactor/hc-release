@@ -8,10 +8,7 @@ from ytmusicapi import YTMusic
 
 PLAYLIST_ID = os.environ.get("YTM_PLAYLIST_ID")
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
-
-# Automated target settings (set via env or workflow)
-REDDIT_SUBREDDIT = os.environ.get("REDDIT_SUBREDDIT", "").strip()
-REDDIT_AUTHOR = os.environ.get("REDDIT_AUTHOR", "sepdri").strip()
+TARGET_USER = os.environ.get("REDDIT_USER", "sepdri").strip()
 
 STATE_FILE = "state.json"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
@@ -37,57 +34,50 @@ def load_state() -> Set[str]:
 
 
 def save_state(processed_ids: Set[str]):
-    # Keep the state file sorted and clean
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump({"processed_post_ids": sorted(list(processed_ids))}, f, indent=2)
 
 
-def fetch_json(url: str) -> dict:
+def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
+    """
+    Pulls the latest submissions authored by the specified user
+    via old.reddit.com JSON feed without using API keys.
+    """
+    url = f"https://old.reddit.com/user/{username}/submitted.json?limit=25"
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
     }
+    
+    print(f"[*] Checking user feed: {url}")
     resp = requests.get(url, headers=headers, timeout=20)
     if resp.status_code == 429:
         raise RuntimeError("Reddit CDN throttled request (HTTP 429).")
     resp.raise_for_status()
-    return resp.json()
 
-
-def get_unprocessed_posts(processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """
-    Finds unprocessed posts. Checks user profile submissions first, 
-    or subreddit /new if specified.
-    Returns: list of (post_id, title, selftext)
-    """
-    if REDDIT_SUBREDDIT:
-        feed_url = f"https://old.reddit.com/r/{REDDIT_SUBREDDIT}/new.json?limit=15"
-    elif REDDIT_AUTHOR:
-        feed_url = f"https://old.reddit.com/user/{REDDIT_AUTHOR}/submitted.json?limit=15"
-    else:
-        return []
-
-    print(f"[*] Checking feed: {feed_url}")
-    data = fetch_json(feed_url)
+    data = resp.json()
     posts = []
 
     children = data.get("data", {}).get("children", [])
     for child in children:
         p = child.get("data", {})
         post_id = p.get("id")
-        # Filter by author if inspecting a subreddit
-        if REDDIT_AUTHOR and p.get("author", "").lower() != REDDIT_AUTHOR.lower():
-            continue
+        author = p.get("author", "")
 
-        if post_id and post_id not in processed_ids:
-            posts.append((post_id, p.get("title", ""), p.get("selftext", "")))
+        # Strict check: must match author and not be processed yet
+        if author.lower() == username.lower() and post_id and post_id not in processed_ids:
+            title = p.get("title", "")
+            selftext = p.get("selftext", "")
+            # Only consider text posts or link posts with selftext tracklists
+            posts.append((post_id, title, selftext))
 
     return posts
 
 
 def parse_tracklist(raw_text: str) -> List[str]:
     candidates = []
+    # Matches: 'Artist - Track Title' or numbered/bulleted '1. Artist - Track Title'
     pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<track>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)(?:\s*\(.*?\))?$",
         re.IGNORECASE,
@@ -113,11 +103,12 @@ def get_existing_video_ids(yt: YTMusic, playlist_id: str) -> Set[str]:
             if vid:
                 existing.add(vid)
     except Exception as e:
-        print(f"[!] Warning reading playlist tracks: {e}")
+        print(f"[!] Warning reading playlist: {e}")
     return existing
 
 
 def resolve_video_id(yt: YTMusic, query: str) -> str:
+    # First search music catalog, then general video results
     results = yt.search(query=query, filter="songs", limit=1)
     if not results:
         results = yt.search(query=query, filter="videos", limit=1)
@@ -137,18 +128,18 @@ def main():
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
     elif direct_target:
         clean_url = direct_target.replace("www.reddit.com", "old.reddit.com").split("?")[0].rstrip("/") + ".json"
-        data = fetch_json(clean_url)
+        headers = {"User-Agent": USER_AGENT}
+        data = requests.get(clean_url, headers=headers, timeout=20).json()
         p = data[0]["data"]["children"][0]["data"]
         posts_to_process.append((p.get("id"), p.get("title", ""), p.get("selftext", "")))
     else:
-        # Automated polling mode
-        posts_to_process = get_unprocessed_posts(processed_ids)
+        posts_to_process = fetch_user_posts(TARGET_USER, processed_ids)
 
     if not posts_to_process:
-        print("[*] No new posts to process.")
+        print(f"[*] No new posts from u/{TARGET_USER} to process.")
         return
 
-    print(f"[*] Found {len(posts_to_process)} post(s) to process.")
+    print(f"[*] Found {len(posts_to_process)} unindexed post(s) from u/{TARGET_USER}.")
 
     yt = init_ytmusic()
     existing_ids = get_existing_video_ids(yt, PLAYLIST_ID)
@@ -157,9 +148,9 @@ def main():
     new_vids_total = []
 
     for post_id, title, selftext in posts_to_process:
-        print(f"\n--- Processing: [{post_id}] {title} ---")
+        print(f"\n--- Checking: [{post_id}] {title} ---")
         tracks = parse_tracklist(f"{title}\n{selftext}")
-        print(f"[*] Found {len(tracks)} track candidates.")
+        print(f"[*] Extracted {len(tracks)} track candidate(s).")
 
         for track_str in tracks:
             vid = resolve_video_id(yt, track_str)
@@ -167,7 +158,7 @@ def main():
                 print(f"  [-] Not found: {track_str}")
                 continue
             if vid in existing_ids:
-                print(f"  [=] Already present: {track_str} ({vid})")
+                print(f"  [=] Already present in playlist: {track_str} ({vid})")
                 continue
 
             print(f"  [+] Match found: {track_str} -> {vid}")
@@ -178,15 +169,14 @@ def main():
             processed_ids.add(post_id)
 
     if new_vids_total:
-        print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist...")
+        print(f"\n[*] Appending {len(new_vids_total)} tracks to playlist {PLAYLIST_ID}...")
         yt.add_playlist_items(playlistId=PLAYLIST_ID, videoIds=new_vids_total, duplicates=False)
         print("[✓] Playlist updated.")
     else:
-        print("\n[*] No new tracks needed appending.")
+        print("\n[*] No new tracks added.")
 
-    # Commit updated state
     save_state(processed_ids)
-    print("[✓] State updated in state.json")
+    print("[✓] state.json updated.")
 
 
 if __name__ == "__main__":
