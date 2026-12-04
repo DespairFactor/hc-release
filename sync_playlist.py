@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import json
+import time
 import requests
 from difflib import SequenceMatcher
 from typing import List, Set, Tuple, Optional, Dict
@@ -10,6 +11,7 @@ from ytmusicapi import YTMusic
 
 PLAYLIST_ID = os.environ.get("YTM_PLAYLIST_ID")
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
+BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
 TARGET_USER = os.environ.get("REDDIT_USER", "sepdri").strip()
 TITLE_PREFIX = os.environ.get("TITLE_PREFIX", "new releases").strip().lower()
 
@@ -22,13 +24,13 @@ ALLOWED_FLAIRS = [
 STATE_FILE = "state.json"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
-# Markers indicating a full release package
+# Markers indicating an album/EP/demo package rather than a single track
 RELEASE_MARKER_REGEX = re.compile(
     r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp)\b",
     re.IGNORECASE,
 )
 
-# Non-essential noise tokens to scrub during string comparisons
+# Tokens to strip when normalizing titles for fuzzy comparisons
 NOISE_TOKENS = [
     "full album", "full ep", "full demo", "full stream",
     "album", "ep", "demo", "lp", "official audio", "official video",
@@ -37,13 +39,18 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Instantiates YTMusic client from environment OAuth secret."""
+    """Instantiates YTMusic client with optional Brand Account user ID context."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
     
     auth_path = "oauth_runner.json"
     with open(auth_path, "w", encoding="utf-8") as f:
         f.write(OAUTH_CONTENT)
+
+    if BRAND_USER_ID:
+        print(f"[*] Initializing YTMusic under Brand Account context: {BRAND_USER_ID}")
+        return YTMusic(auth_path, user=BRAND_USER_ID)
+    
     return YTMusic(auth_path)
 
 
@@ -78,15 +85,12 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """
-    Fetches user submissions exclusively via Arctic Shift's JSON API endpoints.
-    """
+    """Fetches user submissions via Arctic Shift API."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
     }
 
-    # API endpoints (subdomain API host and root /api/ path)
     endpoints = [
         f"https://api.arctic-shift.photon-reddit.com/posts/search?author={username}&limit=15&sort=desc",
         f"https://arctic-shift.photon-reddit.com/api/posts/search?author={username}&limit=15&sort=desc",
@@ -120,7 +124,6 @@ def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, 
         flair = p.get("link_flair_text")
         selftext = p.get("selftext", "")
 
-        # Guard against author mismatch or already processed submissions
         if author.lower() != username.lower() or not post_id or post_id in processed_ids:
             continue
 
@@ -156,7 +159,7 @@ def similarity_ratio(a: str, b: str) -> float:
 
 
 def split_artist_title(raw_str: str) -> Tuple[str, str]:
-    """Splits 'Artist - Title' string into separate parts."""
+    """Splits 'Artist - Title' string into separate components."""
     parts = re.split(r"\s*[-–—]\s*", raw_str, maxsplit=1)
     if len(parts) == 2:
         return parts[0].strip(), parts[1].strip()
@@ -181,10 +184,7 @@ def score_candidate(
 
 
 def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
-    """
-    Parses lines in the post text into candidate items.
-    Classifies lines with album/EP/demo tags as full releases vs standalone tracks.
-    """
+    """Parses lines into release entries, removing bracketed noise."""
     entries = []
     line_pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<content>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)$",
@@ -207,7 +207,6 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
         is_release = bool(RELEASE_MARKER_REGEX.search(cleaned))
         artist, raw_title = split_artist_title(content)
 
-        # Remove bracketed labels (e.g., [Album], (EP)) for a clean search query
         clean_title = re.sub(r"\[.*?\]|\(.*?\)", "", raw_title)
         clean_query = f"{artist} - {clean_title}" if artist else clean_title
         clean_query = re.sub(r"\s+", " ", clean_query).strip()
@@ -238,52 +237,54 @@ def get_existing_video_ids(yt: YTMusic, playlist_id: str) -> Set[str]:
 
 
 def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """
-    Validates album search results using artist and title scoring before unpacking tracks.
-    Falls back to a verified full-stream video if no official album passes.
-    """
+    """Resolves releases by unpacking individual tracks from multi-track albums/playlists."""
     query = entry["query"]
     target_artist = entry["artist"]
     target_title = entry["title"]
 
+    # 1. Search official albums and unpack all individual track video IDs
     try:
-        album_results = yt.search(query=query, filter="albums", limit=3)
+        album_results = yt.search(query=query, filter="albums", limit=5)
         for candidate in album_results:
             cand_title = candidate.get("title", "")
             cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
             art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
 
-            if (art_score >= 0.70 or not target_artist) and tit_score >= 0.65:
+            if (art_score >= 0.65 or not target_artist) and (tit_score >= 0.50 or target_title.lower() in cand_title.lower()):
                 browse_id = candidate.get("browseId")
                 album_details = yt.get_album(browse_id)
                 tracks = album_details.get("tracks", [])
                 video_ids = [t["videoId"] for t in tracks if t.get("videoId")]
                 if video_ids:
-                    print(f"    [Album Match OK] '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f}) -> {len(video_ids)} tracks")
+                    print(f"    [Official Album OK] '{cand_title}' by {cand_artists} -> {len(video_ids)} individual tracks")
                     return video_ids
             else:
-                print(f"    [!] Rejected Album: '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
+                print(f"    [!] Rejected Album Candidate: '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
     except Exception as e:
         print(f"    [!] Album lookup exception for '{query}': {e}")
 
-    # Fallback to full-stream single video upload
-    video_query = f"{query} full stream"
-    video_results = yt.search(query=video_query, filter="videos", limit=3)
-    for candidate in video_results:
-        cand_title = candidate.get("title", "")
-        cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
-        art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
-        combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
+    # 2. Search multi-track playlists
+    try:
+        playlist_results = yt.search(query=f"{query}", filter="playlists", limit=5)
+        for candidate in playlist_results:
+            cand_title = candidate.get("title", "")
+            combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
+            
+            if combined_score >= 0.55:
+                browse_id = candidate.get("browseId")
+                if browse_id:
+                    pl_data = yt.get_playlist(browse_id, limit=None)
+                    tracks = pl_data.get("tracks", [])
+                    video_ids = [t["videoId"] for t in tracks if t.get("videoId")]
+                    if 2 <= len(video_ids) <= 30:
+                        print(f"    [Playlist Match OK] '{cand_title}' -> {len(video_ids)} individual tracks")
+                        return video_ids
+    except Exception as e:
+        print(f"    [!] Playlist search exception for '{query}': {e}")
 
-        if (art_score >= 0.60 and tit_score >= 0.50) or combined_score >= 0.65:
-            vid = candidate.get("videoId")
-            if vid:
-                print(f"    [Stream Match OK] '{cand_title}' (Score: {max(art_score, combined_score):.2f}) -> https://youtu.be/{vid}")
-                return [vid]
-        else:
-            print(f"    [!] Rejected Stream Video: '{cand_title}' (Combined: {combined_score:.2f})")
-
-    return []
+    # 3. Fallback: Search as a standalone song
+    print(f"    [-] No multi-track album/playlist found for '{query}'. Attempting title track resolution...")
+    return resolve_single_track(yt, entry)
 
 
 def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
@@ -292,7 +293,6 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     target_artist = entry["artist"]
     target_title = entry["title"]
 
-    # 1. Search 'songs'
     song_results = yt.search(query=query, filter="songs", limit=3)
     for candidate in song_results:
         cand_title = candidate.get("title", "")
@@ -307,10 +307,13 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         else:
             print(f"    [!] Rejected Song: '{cand_title}' by {cand_artists} (Art: {art_score:.2f}, Tit: {tit_score:.2f})")
 
-    # 2. Fallback to 'videos'
     video_results = yt.search(query=query, filter="videos", limit=3)
     for candidate in video_results:
         cand_title = candidate.get("title", "")
+        if RELEASE_MARKER_REGEX.search(cand_title):
+            print(f"    [!] Skipping continuous stream upload video: '{cand_title}'")
+            continue
+
         cand_artists = [a.get("name", "") for a in candidate.get("artists", [])]
         art_score, tit_score = score_candidate(target_artist, target_title, cand_artists, cand_title)
         combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
@@ -402,7 +405,23 @@ def main():
 
     if new_vids_total:
         print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {PLAYLIST_ID}...")
-        yt.add_playlist_items(playlistId=PLAYLIST_ID, videoIds=new_vids_total, duplicates=False)
+
+        # Chunk into batches of 40 tracks to prevent 401 payload drops
+        batch_size = 40
+        total_batches = (len(new_vids_total) + batch_size - 1) // batch_size
+        
+        for batch_idx in range(total_batches):
+            start = batch_idx * batch_size
+            end = start + batch_size
+            chunk = new_vids_total[start:end]
+            
+            print(f"  > Batch {batch_idx + 1}/{total_batches}: Appending {len(chunk)} track(s)...")
+            yt.add_playlist_items(playlistId=PLAYLIST_ID, videoIds=chunk, duplicates=False)
+            
+            # Short sleep between batches to avoid gateway throttling
+            if batch_idx + 1 < total_batches:
+                time.sleep(1)
+
         print("[✓] Playlist updated successfully.")
     else:
         print("\n[*] No new tracks passed validation and deduplication.")
