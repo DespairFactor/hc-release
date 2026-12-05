@@ -41,7 +41,7 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic using standard browser.json configuration."""
+    """Initializes YTMusic using standard browser.json file on ytmusicapi 1.7.5."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
@@ -72,6 +72,7 @@ def init_ytmusic() -> YTMusic:
 
 
 def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
+    """Reads processed post IDs, track insertion timestamps, and the target playlist ID."""
     processed_ids = set()
     track_added_dates = {}
     playlist_id = None
@@ -90,6 +91,7 @@ def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
 
 
 def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playlist_id: str):
+    """Saves updated post IDs, track timestamps, and persistent playlist ID."""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -103,6 +105,7 @@ def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playl
 
 
 def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: Optional[str]) -> str:
+    """Returns an existing verified playlist ID, or creates a new one and returns its ID."""
     candidate_id = configured_id or state_id
 
     if candidate_id:
@@ -110,6 +113,7 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
             pl_info = yt.get_playlist(candidate_id, limit=1)
             title = pl_info.get("title", "Untitled")
 
+            # Test write access with a temporary track insert/delete
             test_vid = "dQw4w9WgXcQ"
             yt.add_playlist_items(playlistId=candidate_id, videoIds=[test_vid], duplicates=True)
             
@@ -142,6 +146,7 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
 
 
 def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
+    """Verifies that the post matches the target criteria."""
     title_lower = title.strip().lower()
     if ALLOWED_FLAIRS:
         flair_lower = (flair or "").lower().strip()
@@ -151,6 +156,7 @@ def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
 
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
+    """Fetches user submissions via Arctic Shift's official /api/posts/search endpoint."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -218,7 +224,10 @@ def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, 
     return posts
 
 
+# ------------------ HIGH-PRECISION MATCH SCORING ------------------
+
 def clean_text(text: str) -> str:
+    """Normalizes string for comparison: strips noise tokens, years, punctuation, and extra spaces."""
     s = text.lower()
     s = re.sub(r"\b(19\d\d|20\d\d)\b", "", s)
     for token in NOISE_TOKENS:
@@ -228,6 +237,7 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
+    """Computes sequence similarity with strict safeguards against short substring leaks."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
@@ -247,6 +257,7 @@ def similarity_ratio(a: str, b: str) -> float:
 
 
 def split_artist_title(raw_str: str) -> Tuple[str, str]:
+    """Splits 'Artist - Title' string into separate components."""
     parts = re.split(r"\s*[-–—]\s*", raw_str, maxsplit=1)
     if len(parts) == 2:
         return parts[0].strip(), parts[1].strip()
@@ -254,6 +265,7 @@ def split_artist_title(raw_str: str) -> Tuple[str, str]:
 
 
 def parse_duration_seconds(duration_str: Optional[str]) -> int:
+    """Converts duration strings like '32:15' or '1:02:10' into total seconds."""
     if not duration_str:
         return 0
     parts = duration_str.strip().split(":")
@@ -274,6 +286,7 @@ def score_candidate(
     candidate_title: str,
     is_self_titled: bool = False
 ) -> Tuple[float, float]:
+    """Returns strict (artist_score, title_score) from 0.0 to 1.0."""
     best_artist_score = 0.0
     for cand_art in candidate_artists:
         score = similarity_ratio(expected_artist, cand_art)
@@ -295,6 +308,7 @@ def score_candidate(
 
 
 def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
+    """Parses lines into release entries with self-titled and format awareness."""
     entries = []
     line_pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<content>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)$",
@@ -360,6 +374,7 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
 
 
 def get_current_playlist_tracks(yt: YTMusic, playlist_id: str) -> List[Dict[str, str]]:
+    """Fetches all items in the playlist with their videoId and setVideoId."""
     tracks = []
     try:
         playlist = yt.get_playlist(playlist_id, limit=None)
@@ -379,6 +394,7 @@ def purge_expired_tracks(
     current_tracks: List[Dict[str, str]],
     track_added_dates: Dict[str, int],
 ) -> List[Dict[str, str]]:
+    """Identifies and removes tracks that have been in the playlist for >= 365 days."""
     now = int(time.time())
     to_remove = []
 
@@ -411,6 +427,7 @@ def purge_expired_tracks(
 
 
 def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
+    """Last resort: searches specifically for a full-album stream video upload (>= 10 min)."""
     target_artist = entry["artist"]
     target_title = entry["title"]
     year = entry.get("year", "")
@@ -461,6 +478,13 @@ def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
 
 
 def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
+    """
+    Resolution hierarchy:
+      1. Official album multi-track unpacking (OLAK5uy_...)
+      2. Multi-track community playlists (2-30 tracks, strict artist match)
+      3. Standalone individual song/video resolution
+      4. Single continuous full-album stream video (ONLY if individual songs are missing)
+    """
     target_artist = entry["artist"]
     target_title = entry["title"]
     year = entry.get("year", "")
@@ -509,7 +533,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         except Exception as e:
             print(f"    [!] Album lookup exception for '{q}': {e}")
 
-    # 2. Multi-track playlists
+    # 2. Multi-track playlists with strict track-level artist validation
     for q in deduped_queries:
         try:
             playlist_results = yt.search(query=q, filter="playlists", limit=5)
@@ -561,6 +585,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
 
 
 def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
+    """Validates single song matches against artist and track title before accepting."""
     query = entry["query"]
     target_artist = entry["artist"]
     target_title = entry["title"]
@@ -602,6 +627,8 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     return []
 
 
+# ------------------ MAIN PIPELINE ------------------
+
 def main():
     processed_ids, track_added_dates, state_playlist_id = load_state()
     configured_playlist_id = os.environ.get("YTM_PLAYLIST_ID", "").strip() or None
@@ -610,7 +637,10 @@ def main():
 
     yt = init_ytmusic()
 
+    # 1. Resolve or create target playlist
     active_playlist_id = get_or_create_playlist(yt, configured_playlist_id, state_playlist_id)
+
+    # 2. Fetch current playlist state
     current_tracks = get_current_playlist_tracks(yt, active_playlist_id)
     print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
 
@@ -620,9 +650,11 @@ def main():
         if vid not in track_added_dates:
             track_added_dates[vid] = now
 
+    # 3. Evict tracks older than 365 days
     current_tracks = purge_expired_tracks(yt, active_playlist_id, current_tracks, track_added_dates)
     existing_video_ids = {t["videoId"] for t in current_tracks}
 
+    # 4. Collect posts to process
     posts_to_process = []
     if raw_text:
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
@@ -681,6 +713,7 @@ def main():
         if post_id != "manual_text":
             processed_ids.add(post_id)
 
+    # 5. Append new tracks in batches of 40
     if new_vids_total:
         print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {active_playlist_id}...")
         batch_size = 40
