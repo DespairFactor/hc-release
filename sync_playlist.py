@@ -56,18 +56,7 @@ def init_ytmusic() -> YTMusic:
 
     print("[*] Initializing YTMusic client from browser.json...")
     yt = YTMusic(session_file, **kwargs)
-
-    # Verify session via library playlists
-    try:
-        test_library = yt.get_library_playlists(limit=5)
-        print(f"[✓] Session verified (Library accessible, found {len(test_library)} sample playlist(s)).")
-    except Exception as e:
-        raise RuntimeError(
-            f"YouTube rejected session credentials: {e}\n"
-            "Ensure YTM_OAUTH_JSON contains unexpired headers captured from music.youtube.com "
-            "while logged into the correct channel."
-        )
-
+    print("[✓] YTMusic client initialized successfully.")
     return yt
 
 
