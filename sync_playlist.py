@@ -9,7 +9,6 @@ from difflib import SequenceMatcher
 from typing import List, Set, Tuple, Optional, Dict
 from ytmusicapi import YTMusic
 
-PLAYLIST_ID = os.environ.get("YTM_PLAYLIST_ID")
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
 BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
 TARGET_USER = os.environ.get("REDDIT_USER", "sepdri").strip()
@@ -43,7 +42,7 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Instantiates YTMusic client with Brand Account support."""
+    """Instantiates YTMusic client handling OAuth credentials or browser headers."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
@@ -51,17 +50,43 @@ def init_ytmusic() -> YTMusic:
     with open(auth_path, "w", encoding="utf-8") as f:
         f.write(OAUTH_CONTENT)
 
+    try:
+        raw_data = json.loads(OAUTH_CONTENT)
+    except Exception as e:
+        raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
+
+    kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Initializing YTMusic under Brand Account context: {BRAND_USER_ID}")
-        return YTMusic(auth_path, user=BRAND_USER_ID)
+        kwargs["user"] = BRAND_USER_ID
 
-    return YTMusic(auth_path)
+    # Case 1: OAuth token format
+    if isinstance(raw_data, dict) and "refresh_token" in raw_data:
+        client_id = raw_data.get("client_id") or os.environ.get("YTM_OAUTH_CLIENT_ID")
+        client_secret = raw_data.get("client_secret") or os.environ.get("YTM_OAUTH_CLIENT_SECRET")
+
+        if client_id and client_secret:
+            from ytmusicapi.auth.oauth import OAuthCredentials
+            oauth_creds = OAuthCredentials(client_id=client_id, client_secret=client_secret)
+            return YTMusic(auth=auth_path, user=BRAND_USER_ID, oauth_credentials=oauth_creds)
+        else:
+            try:
+                return YTMusic(auth_path, **kwargs)
+            except Exception:
+                return YTMusic(auth=raw_data, **kwargs)
+
+    # Case 2: Browser header JSON format
+    return YTMusic(auth_path, **kwargs)
 
 
-def load_state() -> Tuple[Set[str], Dict[str, int]]:
-    """Reads processed post IDs and track insertion timestamps."""
+def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
+    """
+    Reads processed post IDs, track insertion timestamps, and the target playlist ID.
+    Returns: (processed_ids_set, track_added_dates_dict, target_playlist_id)
+    """
     processed_ids = set()
     track_added_dates = {}
+    playlist_id = None
 
     if os.path.exists(STATE_FILE):
         try:
@@ -69,23 +94,56 @@ def load_state() -> Tuple[Set[str], Dict[str, int]]:
                 data = json.load(f)
                 processed_ids = set(data.get("processed_post_ids", []))
                 track_added_dates = data.get("track_added_dates", {})
+                playlist_id = data.get("target_playlist_id")
         except Exception as e:
             print(f"[!] Warning reading state.json: {e}")
 
-    return processed_ids, track_added_dates
+    return processed_ids, track_added_dates, playlist_id
 
 
-def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int]):
-    """Saves updated post IDs and track timestamps to the JSON tracker."""
+def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playlist_id: str):
+    """Saves updated post IDs, track timestamps, and persistent playlist ID."""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(
             {
+                "target_playlist_id": playlist_id,
                 "processed_post_ids": sorted(list(processed_ids)),
                 "track_added_dates": track_added_dates,
             },
             f,
             indent=2,
         )
+
+
+def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: Optional[str]) -> str:
+    """
+    Returns an existing verified playlist ID, or creates a new one and returns its ID.
+    Priority: ENV override -> state.json -> auto-create new playlist.
+    """
+    candidate_id = configured_id or state_id
+
+    if candidate_id:
+        try:
+            pl_info = yt.get_playlist(candidate_id, limit=1)
+            title = pl_info.get("title", "Untitled")
+            print(f"[✓] Using established playlist: '{title}' ({candidate_id})")
+            return candidate_id
+        except Exception as e:
+            print(f"[!] Configured playlist ID '{candidate_id}' cannot be accessed or edited ({e}).")
+            print("[*] Falling back to automated playlist creation...")
+
+    # Auto-create new playlist
+    new_title = "r/Hardcore New Releases (Auto-Sync)"
+    new_desc = "Automated rolling sync of weekly hardcore releases from u/sepdri. Tracks persist for 365 days."
+    print(f"[*] Creating new playlist: '{new_title}'...")
+
+    new_id = yt.create_playlist(
+        title=new_title,
+        description=new_desc,
+        privacy_status="PUBLIC"
+    )
+    print(f"[✓] Created new playlist successfully: ID = {new_id}")
+    return new_id
 
 
 def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
@@ -427,7 +485,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     """
     Resolution hierarchy:
       1. Official album multi-track unpacking (OLAK5uy_...)
-      2. Multi-track community playlists (2-30 tracks, STRICT artist check)
+      2. Multi-track community playlists (2-30 tracks, strict artist match)
       3. Standalone individual song/video resolution
       4. Single continuous full-album stream video (ONLY if individual songs are missing)
     """
@@ -488,7 +546,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                 cand_author = candidate.get("author", "")
                 combined_score = similarity_ratio(f"{target_artist} {target_title}", cand_title)
 
-                # Reject obvious false positive playlist names
                 if combined_score < 0.75 and not (is_self_titled and similarity_ratio(target_artist, cand_title) >= 0.80):
                     continue
 
@@ -501,7 +558,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                 if not (2 <= len(tracks) <= 30):
                     continue
 
-                # Verify artist on the tracks inside the playlist to prevent user-compilation contamination
                 matching_tracks = 0
                 for tr in tracks[:4]:
                     tr_artists = [a.get("name", "") for a in tr.get("artists", [])]
@@ -510,7 +566,6 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
                             matching_tracks += 1
                             break
 
-                # If the author matches OR at least half the inspected tracks match the target artist
                 author_matches = similarity_ratio(target_artist, cand_author) >= 0.80
                 if author_matches or matching_tracks >= min(2, len(tracks)):
                     video_ids = [t["videoId"] for t in tracks if t.get("videoId")]
@@ -579,18 +634,18 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
 # ------------------ MAIN PIPELINE ------------------
 
 def main():
-    if not PLAYLIST_ID:
-        print("Error: Missing YTM_PLAYLIST_ID environment variable.")
-        sys.exit(1)
-
-    processed_ids, track_added_dates = load_state()
+    processed_ids, track_added_dates, state_playlist_id = load_state()
+    configured_playlist_id = os.environ.get("YTM_PLAYLIST_ID", "").strip() or None
     direct_target = os.environ.get("REDDIT_TARGET", "").strip()
     raw_text = os.environ.get("RAW_INPUT_TEXT", "").strip()
 
     yt = init_ytmusic()
 
-    # 1. Fetch current playlist state
-    current_tracks = get_current_playlist_tracks(yt, PLAYLIST_ID)
+    # 1. Resolve or create target playlist
+    active_playlist_id = get_or_create_playlist(yt, configured_playlist_id, state_playlist_id)
+
+    # 2. Fetch current playlist state
+    current_tracks = get_current_playlist_tracks(yt, active_playlist_id)
     print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
 
     now = int(time.time())
@@ -599,11 +654,11 @@ def main():
         if vid not in track_added_dates:
             track_added_dates[vid] = now
 
-    # 2. Evict any tracks older than 365 days
-    current_tracks = purge_expired_tracks(yt, PLAYLIST_ID, current_tracks, track_added_dates)
+    # 3. Evict tracks older than 365 days
+    current_tracks = purge_expired_tracks(yt, active_playlist_id, current_tracks, track_added_dates)
     existing_video_ids = {t["videoId"] for t in current_tracks}
 
-    # 3. Collect posts to process
+    # 4. Collect posts to process
     posts_to_process = []
     if raw_text:
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
@@ -626,7 +681,7 @@ def main():
 
     if not posts_to_process:
         print(f"[*] No new matching posts from u/{TARGET_USER}.")
-        save_state(processed_ids, track_added_dates)
+        save_state(processed_ids, track_added_dates, active_playlist_id)
         return
 
     print(f"[*] Found {len(posts_to_process)} qualifying post(s) to process.")
@@ -663,9 +718,9 @@ def main():
         if post_id != "manual_text":
             processed_ids.add(post_id)
 
-    # 4. Append new tracks in batches of 40 with retry on token/network hiccups
+    # 5. Append new tracks in batches of 40
     if new_vids_total:
-        print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {PLAYLIST_ID}...")
+        print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {active_playlist_id}...")
         batch_size = 40
         total_batches = (len(new_vids_total) + batch_size - 1) // batch_size
 
@@ -675,7 +730,7 @@ def main():
             chunk = new_vids_total[start:end]
 
             print(f"  > Batch {batch_idx + 1}/{total_batches}: Appending {len(chunk)} track(s)...")
-            yt.add_playlist_items(playlistId=PLAYLIST_ID, videoIds=chunk, duplicates=False)
+            yt.add_playlist_items(playlistId=active_playlist_id, videoIds=chunk, duplicates=False)
 
             if batch_idx + 1 < total_batches:
                 time.sleep(1)
@@ -684,8 +739,8 @@ def main():
     else:
         print("\n[*] No new tracks passed validation and deduplication.")
 
-    save_state(processed_ids, track_added_dates)
-    print("[✓] state.json updated.")
+    save_state(processed_ids, track_added_dates, active_playlist_id)
+    print(f"[✓] state.json updated with playlist ID: {active_playlist_id}")
 
 
 if __name__ == "__main__":
