@@ -42,7 +42,7 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic using browser session headers directly in memory."""
+    """Initializes YTMusic by writing canonicalized browser headers to a file."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
@@ -54,7 +54,7 @@ def init_ytmusic() -> YTMusic:
     if not isinstance(raw_data, dict):
         raise ValueError(f"YTM_OAUTH_JSON must be a JSON object/dict, got {type(raw_data)}")
 
-    # Map keys to the exact casing ytmusicapi requires to bypass OAuth detection
+    # Map keys to the exact casing ytmusicapi requires for browser headers
     header_key_map = {
         "user-agent": "User-Agent",
         "cookie": "Cookie",
@@ -79,13 +79,18 @@ def init_ytmusic() -> YTMusic:
 
     print(f"[*] Canonicalized Header Keys: {list(cleaned_headers.keys())}")
 
+    # ytmusicapi requires browser headers to be passed as a file path string
+    session_file = "browser_session.json"
+    with open(session_file, "w", encoding="utf-8") as f:
+        json.dump(cleaned_headers, f, indent=2)
+
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print("[*] Initializing YTMusic client directly with in-memory headers...")
-    yt = YTMusic(auth=cleaned_headers, **kwargs)
+    print(f"[*] Initializing YTMusic client from session file: {session_file}...")
+    yt = YTMusic(auth=session_file, **kwargs)
 
     # Verify session via library playlists
     try:
