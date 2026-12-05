@@ -42,22 +42,23 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic using raw HTTP headers format to bypass OAuth parser."""
+    """Initializes YTMusic using raw multiline HTTP headers to bypass OAuth checks."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
     content = OAUTH_CONTENT.strip()
 
-    # If the secret is JSON, format it into raw HTTP request headers text
+    # If payload is JSON, convert into raw HTTP header lines
     if content.startswith("{"):
         try:
             data = json.loads(content)
             lines = []
             for k, v in data.items():
-                if k.lower() in ["scope", "access_token", "refresh_token", "token_type"]:
+                if k.lower() in ["scope", "access_token", "refresh_token", "token_type", "expires_in"]:
                     continue
                 lines.append(f"{k}: {v}")
-            if not any(line.lower().startswith("x-origin:") for line in lines):
+            # Ensure origin/x-origin exists for SAPISID hash generation
+            if not any(line.lower().startswith("x-origin:") or line.lower().startswith("origin:") for line in lines):
                 lines.append("x-origin: https://music.youtube.com")
             headers_payload = "\n".join(lines)
         except Exception:
@@ -71,7 +72,7 @@ def init_ytmusic() -> YTMusic:
         kwargs["user"] = BRAND_USER_ID
 
     print("[*] Initializing YTMusic via raw browser header block...")
-    # Passing a multiline string forces ytmusicapi to use its native browser parser
+    # Passing a multiline string directly triggers setup_raw_headers in ytmusicapi
     yt = YTMusic(auth=headers_payload, **kwargs)
 
     # Verify session via library playlists
@@ -82,7 +83,7 @@ def init_ytmusic() -> YTMusic:
         raise RuntimeError(
             f"YouTube rejected session credentials: {e}\n"
             "Ensure YTM_OAUTH_JSON contains unexpired headers captured from music.youtube.com "
-            "(via 'ytmusicapi setup') while logged into the correct channel."
+            "while logged into the correct channel."
         )
 
     return yt
