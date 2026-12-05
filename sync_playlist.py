@@ -42,26 +42,35 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic using browser session headers and verifies authentication via library."""
+    """Initializes YTMusic using browser session headers directly in memory."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    auth_path = "browser_session.json"
     try:
-        auth_data = json.loads(OAUTH_CONTENT)
+        raw_data = json.loads(OAUTH_CONTENT)
     except Exception as e:
         raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
 
-    with open(auth_path, "w", encoding="utf-8") as f:
-        json.dump(auth_data, f, indent=2)
+    if not isinstance(raw_data, dict):
+        raise ValueError(f"YTM_OAUTH_JSON must be a JSON object/dict, got {type(raw_data)}")
 
-    print("[*] Initializing YTMusic client with browser headers...")
+    # Diagnostic: Print non-sensitive keys to confirm what the runner sees
+    print(f"[*] Keys received in YTM_OAUTH_JSON: {list(raw_data.keys())}")
+
+    # Strip any stray keys that cause ytmusicapi to misclassify headers as OAuth
+    oauth_flags = [
+        "scope", "token_type", "access_token", "refresh_token", 
+        "expires_in", "expires_at", "client_id", "client_secret"
+    ]
+    cleaned_headers = {k: v for k, v in raw_data.items() if k.lower() not in oauth_flags}
+
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    yt = YTMusic(auth_path, **kwargs)
+    print("[*] Initializing YTMusic client directly with in-memory headers...")
+    yt = YTMusic(auth=cleaned_headers, **kwargs)
 
     # Verify session via library playlists
     try:
