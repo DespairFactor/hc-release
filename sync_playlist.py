@@ -9,6 +9,13 @@ import requests
 from difflib import SequenceMatcher
 from typing import List, Set, Tuple, Optional, Dict
 from ytmusicapi import YTMusic
+try:
+    from ytmusicapi.constants import AuthType
+except ImportError:
+    # Older ytmusicapi compatibility
+    class AuthType:
+        BROWSER = "browser"
+        OAUTH = "oauth"
 
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
 BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
@@ -87,7 +94,6 @@ def init_ytmusic() -> YTMusic:
         sapisid_val = sapisid_match.group(1).strip()
         auth_header = generate_sapisid_hash(sapisid_val, origin)
 
-    # 1. Instantiate completely blank YTMusic instance (auth=None)
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
@@ -96,7 +102,10 @@ def init_ytmusic() -> YTMusic:
     print("[*] Instantiating YTMusic client and mounting direct session authorization...")
     yt = YTMusic(**kwargs)
 
-    # 2. Directly mount the authenticated headers onto the requests session
+    # Directly set internal auth flag to BROWSER so _check_auth() passes
+    yt.auth_type = AuthType.BROWSER
+
+    # Construct the complete headers dictionary
     session_headers = {
         "User-Agent": user_agent,
         "Accept": "*/*",
@@ -110,14 +119,13 @@ def init_ytmusic() -> YTMusic:
     if auth_header:
         session_headers["Authorization"] = auth_header
 
-    # Apply to the internal requests session and ytmusicapi's auth headers cache
+    # Apply headers to both the requests session and internal header attributes
     yt._session.headers.update(session_headers)
-    if hasattr(yt, "_auth_headers"):
-        yt._auth_headers.update(session_headers)
-    elif hasattr(yt, "auth_headers"):
-        yt.auth_headers.update(session_headers)
+    yt._auth_headers = session_headers
+    if hasattr(yt, "auth_headers"):
+        yt.auth_headers = session_headers
 
-    # 3. Verify session via library playlists
+    # Verify session via library playlists
     try:
         test_library = yt.get_library_playlists(limit=5)
         print(f"[✓] Session verified (Library accessible, found {len(test_library)} sample playlist(s)).")
