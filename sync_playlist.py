@@ -42,55 +42,42 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic and directly configures authenticated session headers."""
+    """Initializes YTMusic using raw HTTP headers format to bypass OAuth parser."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    try:
-        raw_data = json.loads(OAUTH_CONTENT)
-    except Exception as e:
-        raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
+    content = OAUTH_CONTENT.strip()
 
-    if not isinstance(raw_data, dict):
-        raise ValueError(f"YTM_OAUTH_JSON must be a JSON object/dict, got {type(raw_data)}")
+    # If the secret is JSON, format it into raw HTTP request headers text
+    if content.startswith("{"):
+        try:
+            data = json.loads(content)
+            lines = []
+            for k, v in data.items():
+                if k.lower() in ["scope", "access_token", "refresh_token", "token_type"]:
+                    continue
+                lines.append(f"{k}: {v}")
+            if not any(line.lower().startswith("x-origin:") for line in lines):
+                lines.append("x-origin: https://music.youtube.com")
+            headers_payload = "\n".join(lines)
+        except Exception:
+            headers_payload = content
+    else:
+        headers_payload = content
 
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    # Instantiate unauthenticated client to completely avoid file-parsing and oauth detection
-    yt = YTMusic(**kwargs)
-
-    raw_cookie = raw_data.get("cookie") or raw_data.get("Cookie") or ""
-    user_agent = (
-        raw_data.get("user-agent")
-        or raw_data.get("User-Agent")
-        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
-    )
-
-    session_headers = {
-        "User-Agent": user_agent,
-        "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-        "x-origin": "https://music.youtube.com",
-        "origin": "https://music.youtube.com",
-        "X-Goog-AuthUser": str(raw_data.get("x-goog-authuser", raw_data.get("X-Goog-AuthUser", "0"))),
-        "Cookie": raw_cookie,
-    }
-
-    for k in ["authorization", "Authorization"]:
-        if k in raw_data:
-            session_headers["Authorization"] = raw_data[k]
-
-    yt._session.headers.update(session_headers)
-    print(f"[*] Authenticated session injected with {len(session_headers)} header fields.")
+    print("[*] Initializing YTMusic via raw browser header block...")
+    # Passing a multiline string forces ytmusicapi to use its native browser parser
+    yt = YTMusic(auth=headers_payload, **kwargs)
 
     # Verify session via library playlists
     try:
         test_library = yt.get_library_playlists(limit=5)
-        print(f"[✓] Session verified (Library accessible, {len(test_library)} sample playlist(s) retrieved).")
+        print(f"[✓] Session verified (Library accessible, found {len(test_library)} sample playlist(s)).")
     except Exception as e:
         raise RuntimeError(
             f"YouTube rejected session credentials: {e}\n"
