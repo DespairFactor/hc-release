@@ -42,41 +42,39 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Instantiates YTMusic client handling OAuth credentials or browser headers."""
+    """Initializes YTMusic using browser session headers and verifies authentication."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    auth_path = "oauth_runner.json"
-    with open(auth_path, "w", encoding="utf-8") as f:
-        f.write(OAUTH_CONTENT)
-
+    auth_path = "browser_session.json"
     try:
-        raw_data = json.loads(OAUTH_CONTENT)
+        auth_data = json.loads(OAUTH_CONTENT)
     except Exception as e:
         raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
 
+    with open(auth_path, "w", encoding="utf-8") as f:
+        json.dump(auth_data, f, indent=2)
+
+    print("[*] Initializing YTMusic client with browser headers...")
     kwargs = {}
     if BRAND_USER_ID:
-        print(f"[*] Initializing YTMusic under Brand Account context: {BRAND_USER_ID}")
+        print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    # Case 1: OAuth token format
-    if isinstance(raw_data, dict) and "refresh_token" in raw_data:
-        client_id = raw_data.get("client_id") or os.environ.get("YTM_OAUTH_CLIENT_ID")
-        client_secret = raw_data.get("client_secret") or os.environ.get("YTM_OAUTH_CLIENT_SECRET")
+    yt = YTMusic(auth_path, **kwargs)
 
-        if client_id and client_secret:
-            from ytmusicapi.auth.oauth import OAuthCredentials
-            oauth_creds = OAuthCredentials(client_id=client_id, client_secret=client_secret)
-            return YTMusic(auth=auth_path, user=BRAND_USER_ID, oauth_credentials=oauth_creds)
-        else:
-            try:
-                return YTMusic(auth_path, **kwargs)
-            except Exception:
-                return YTMusic(auth=raw_data, **kwargs)
+    # Verify session is actively authenticated
+    try:
+        history = yt.get_history()
+        print(f"[✓] Session verified (History accessible, sample count: {len(history)}).")
+    except Exception as e:
+        raise RuntimeError(
+            f"YouTube rejected session credentials: {e}\n"
+            "Ensure YTM_OAUTH_JSON contains unexpired headers captured from music.youtube.com "
+            "(via 'ytmusicapi setup') while logged into the correct channel."
+        )
 
-    # Case 2: Browser header JSON format
-    return YTMusic(auth_path, **kwargs)
+    return yt
 
 
 def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
@@ -118,7 +116,7 @@ def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playl
 def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: Optional[str]) -> str:
     """
     Returns an existing verified playlist ID, or creates a new one and returns its ID.
-    Priority: ENV override -> state.json -> auto-create new playlist.
+    Validates write permissions before accepting candidate_id.
     """
     candidate_id = configured_id or state_id
 
@@ -126,13 +124,26 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
         try:
             pl_info = yt.get_playlist(candidate_id, limit=1)
             title = pl_info.get("title", "Untitled")
-            print(f"[✓] Using established playlist: '{title}' ({candidate_id})")
+
+            # Test write access with a temporary track insert/delete
+            test_vid = "dQw4w9WgXcQ"
+            yt.add_playlist_items(playlistId=candidate_id, videoIds=[test_vid], duplicates=True)
+            
+            pl_after = yt.get_playlist(candidate_id, limit=50)
+            for item in reversed(pl_after.get("tracks", [])):
+                if item.get("videoId") == test_vid and item.get("setVideoId"):
+                    yt.remove_playlist_items(playlistId=candidate_id, videos=[{
+                        "videoId": test_vid,
+                        "setVideoId": item["setVideoId"]
+                    }])
+                    break
+
+            print(f"[✓] Verified write access to existing playlist: '{title}' ({candidate_id})")
             return candidate_id
         except Exception as e:
-            print(f"[!] Configured playlist ID '{candidate_id}' cannot be accessed or edited ({e}).")
-            print("[*] Falling back to automated playlist creation...")
+            print(f"[!] Target playlist '{candidate_id}' lacks write permissions ({e}).")
+            print("[*] Creating a new playlist under this session...")
 
-    # Auto-create new playlist
     new_title = "r/Hardcore New Releases (Auto-Sync)"
     new_desc = "Automated rolling sync of weekly hardcore releases from u/sepdri. Tracks persist for 365 days."
     print(f"[*] Creating new playlist: '{new_title}'...")
@@ -142,7 +153,7 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
         description=new_desc,
         privacy_status="PUBLIC"
     )
-    print(f"[✓] Created new playlist successfully: ID = {new_id}")
+    print(f"[✓] Created new playlist: ID = {new_id}")
     return new_id
 
 
@@ -537,7 +548,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         except Exception as e:
             print(f"    [!] Album lookup exception for '{q}': {e}")
 
-    # 2. Search multi-track playlists with STRICT artist validation on inner tracks
+    # 2. Search multi-track playlists with strict track-level artist validation
     for q in deduped_queries:
         try:
             playlist_results = yt.search(query=q, filter="playlists", limit=5)
