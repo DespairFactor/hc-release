@@ -42,7 +42,7 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic by writing canonicalized browser headers to a file."""
+    """Initializes YTMusic and directly configures authenticated session headers."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
@@ -54,43 +54,38 @@ def init_ytmusic() -> YTMusic:
     if not isinstance(raw_data, dict):
         raise ValueError(f"YTM_OAUTH_JSON must be a JSON object/dict, got {type(raw_data)}")
 
-    # Map keys to the exact casing ytmusicapi requires for browser headers
-    header_key_map = {
-        "user-agent": "User-Agent",
-        "cookie": "Cookie",
-        "accept": "Accept",
-        "accept-encoding": "Accept-Encoding",
-        "content-type": "Content-Type",
-        "content-encoding": "Content-Encoding",
-        "origin": "x-origin",
-        "x-origin": "x-origin",
-        "x-goog-authuser": "X-Goog-AuthUser",
-        "authorization": "Authorization",
-    }
-
-    cleaned_headers = {}
-    for k, v in raw_data.items():
-        k_lower = k.lower().strip()
-        canonical_key = header_key_map.get(k_lower, k)
-        cleaned_headers[canonical_key] = v
-
-    if "x-origin" not in cleaned_headers and "origin" in raw_data:
-        cleaned_headers["x-origin"] = raw_data["origin"]
-
-    print(f"[*] Canonicalized Header Keys: {list(cleaned_headers.keys())}")
-
-    # ytmusicapi requires browser headers to be passed as a file path string
-    session_file = "browser_session.json"
-    with open(session_file, "w", encoding="utf-8") as f:
-        json.dump(cleaned_headers, f, indent=2)
-
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print(f"[*] Initializing YTMusic client from session file: {session_file}...")
-    yt = YTMusic(auth=session_file, **kwargs)
+    # Instantiate unauthenticated client to completely avoid file-parsing and oauth detection
+    yt = YTMusic(**kwargs)
+
+    raw_cookie = raw_data.get("cookie") or raw_data.get("Cookie") or ""
+    user_agent = (
+        raw_data.get("user-agent")
+        or raw_data.get("User-Agent")
+        or "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
+    )
+
+    session_headers = {
+        "User-Agent": user_agent,
+        "Accept": "*/*",
+        "Accept-Encoding": "gzip, deflate",
+        "Content-Type": "application/json",
+        "x-origin": "https://music.youtube.com",
+        "origin": "https://music.youtube.com",
+        "X-Goog-AuthUser": str(raw_data.get("x-goog-authuser", raw_data.get("X-Goog-AuthUser", "0"))),
+        "Cookie": raw_cookie,
+    }
+
+    for k in ["authorization", "Authorization"]:
+        if k in raw_data:
+            session_headers["Authorization"] = raw_data[k]
+
+    yt._session.headers.update(session_headers)
+    print(f"[*] Authenticated session injected with {len(session_headers)} header fields.")
 
     # Verify session via library playlists
     try:
