@@ -63,7 +63,7 @@ def init_ytmusic() -> YTMusic:
 
     yt = YTMusic(auth_path, **kwargs)
 
-    # Verify session via library instead of history (history throws YTMusicServerError if paused)
+    # Verify session via library playlists
     try:
         test_library = yt.get_library_playlists(limit=5)
         print(f"[✓] Session verified (Library accessible, {len(test_library)} sample playlist(s) retrieved).")
