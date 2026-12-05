@@ -54,15 +54,30 @@ def init_ytmusic() -> YTMusic:
     if not isinstance(raw_data, dict):
         raise ValueError(f"YTM_OAUTH_JSON must be a JSON object/dict, got {type(raw_data)}")
 
-    # Diagnostic: Print non-sensitive keys to confirm what the runner sees
-    print(f"[*] Keys received in YTM_OAUTH_JSON: {list(raw_data.keys())}")
+    # Map keys to the exact casing ytmusicapi requires to bypass OAuth detection
+    header_key_map = {
+        "user-agent": "User-Agent",
+        "cookie": "Cookie",
+        "accept": "Accept",
+        "accept-encoding": "Accept-Encoding",
+        "content-type": "Content-Type",
+        "content-encoding": "Content-Encoding",
+        "origin": "x-origin",
+        "x-origin": "x-origin",
+        "x-goog-authuser": "X-Goog-AuthUser",
+        "authorization": "Authorization",
+    }
 
-    # Strip any stray keys that cause ytmusicapi to misclassify headers as OAuth
-    oauth_flags = [
-        "scope", "token_type", "access_token", "refresh_token", 
-        "expires_in", "expires_at", "client_id", "client_secret"
-    ]
-    cleaned_headers = {k: v for k, v in raw_data.items() if k.lower() not in oauth_flags}
+    cleaned_headers = {}
+    for k, v in raw_data.items():
+        k_lower = k.lower().strip()
+        canonical_key = header_key_map.get(k_lower, k)
+        cleaned_headers[canonical_key] = v
+
+    if "x-origin" not in cleaned_headers and "origin" in raw_data:
+        cleaned_headers["x-origin"] = raw_data["origin"]
+
+    print(f"[*] Canonicalized Header Keys: {list(cleaned_headers.keys())}")
 
     kwargs = {}
     if BRAND_USER_ID:
