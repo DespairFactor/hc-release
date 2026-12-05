@@ -140,19 +140,23 @@ def init_ytmusic() -> YTMusic:
     yt.headers.update(active_headers)
     yt._session.headers.update(active_headers)
 
-    # Monkey-patch _send_request on this instance to ensure Authorization is always injected
+    # Monkey-patch _send_request cleanly matching its exact 2-argument signature: (endpoint, body)
     original_send_request = yt._send_request
 
-    def authenticated_send_request(endpoint: str, body: dict, additional_headers: dict = None):
-        if additional_headers is None:
-            additional_headers = {}
+    def authenticated_send_request(endpoint: str, body: dict):
         if sapisid_val:
             auth_header = generate_sapisid_hash(sapisid_val, origin)
-            additional_headers["Authorization"] = auth_header
-            additional_headers["X-Origin"] = origin
-            additional_headers["Origin"] = origin
-            additional_headers["Cookie"] = cookie_str
-        return original_send_request(endpoint, body, additional_headers=additional_headers)
+            yt.headers["Authorization"] = auth_header
+            yt.headers["X-Origin"] = origin
+            yt.headers["Origin"] = origin
+            yt.headers["Cookie"] = cookie_str
+            yt._session.headers.update({
+                "Authorization": auth_header,
+                "X-Origin": origin,
+                "Origin": origin,
+                "Cookie": cookie_str
+            })
+        return original_send_request(endpoint, body)
 
     yt._send_request = authenticated_send_request
 
