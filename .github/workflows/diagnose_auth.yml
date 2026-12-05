@@ -1,0 +1,113 @@
+name: Diagnose YouTube Music Auth
+
+on:
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install ytmusicapi requests
+
+      - name: Run Auth Diagnostic
+        env:
+          YTM_OAUTH_JSON: ${{ secrets.YTM_OAUTH_JSON }}
+          YTM_PLAYLIST_ID: ${{ secrets.YTM_PLAYLIST_ID }}
+          YTM_BRAND_USER_ID: ${{ secrets.YTM_BRAND_USER_ID }}
+        run: |
+          python - << 'EOF'
+          import os
+          import sys
+          import json
+          from ytmusicapi import YTMusic
+
+          oauth_content = os.environ.get("YTM_OAUTH_JSON", "").strip()
+          target_pid = os.environ.get("YTM_PLAYLIST_ID", "").strip()
+          brand_id = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
+
+          if not oauth_content:
+              print("[!] ERROR: YTM_OAUTH_JSON secret is empty.")
+              sys.exit(1)
+
+          if not target_pid:
+              print("[!] ERROR: YTM_PLAYLIST_ID secret is empty.")
+              sys.exit(1)
+
+          # Write secret temporarily to run auth
+          with open("diag_auth.json", "w", encoding="utf-8") as f:
+              f.write(oauth_content)
+
+          print(f"[*] Configured Target Playlist ID: '{target_pid}' (Length: {len(target_pid)} chars)")
+          if len(target_pid) < 30:
+              print(f"[!] WARNING: Playlist ID '{target_pid}' is unusually short. Normal IDs start with PL and are 34 characters.")
+
+          # Initialize client
+          try:
+              if brand_id:
+                  print(f"[*] Initializing with Brand User ID: {brand_id}")
+                  yt = YTMusic("diag_auth.json", user=brand_id)
+              else:
+                  print("[*] Initializing standard account context...")
+                  yt = YTMusic("diag_auth.json")
+          except Exception as e:
+              print(f"[!] Failed to initialize YTMusic: {e}")
+              sys.exit(1)
+
+          # 1. Fetch library playlists to verify ownership
+          print("\n[*] Querying playlists owned/saved in your library...")
+          try:
+              library_playlists = yt.get_library_playlists(limit=50)
+              print(f"[*] Retrieved {len(library_playlists)} playlist(s) from your library:")
+              
+              owned_map = {}
+              for p in library_playlists:
+                  pid = p.get("playlistId", "")
+                  title = p.get("title", "Untitled")
+                  owned_map[pid] = title
+                  print(f"    - [{pid}] {title}")
+
+              print("\n--- Identity Check Results ---")
+              if target_pid in owned_map:
+                  print(f"[✓] MATCH FOUND: '{owned_map[target_pid]}' ({target_pid}) is in your library.")
+              else:
+                  print(f"[X] MISMATCH: Target ID '{target_pid}' was NOT found in this account's library.")
+                  print("    -> Either the ID is truncated, or this token belongs to a different Google account / sub-channel.")
+
+          except Exception as e:
+              print(f"[!] Failed to fetch library playlists: {e}")
+
+          # 2. Test edit permissions with a harmless add/delete check
+          print(f"\n[*] Testing mutation/edit permissions directly on '{target_pid}'...")
+          # Using a known YouTube system sample video ID for test (Rick Astley - Never Gonna Give You Up)
+          test_video = "dQw4w9WgXcQ"
+          try:
+              resp = yt.add_playlist_items(playlistId=target_pid, videoIds=[test_video], duplicates=True)
+              print(f"[✓] SUCCESS: Playlist edit succeeded! Response status: {resp.get('status', 'OK')}")
+
+              # Clean up the test video
+              playlist = yt.get_playlist(target_pid, limit=100)
+              tracks = playlist.get("tracks", [])
+              # Find the item we just added
+              added_item = next((t for t in reversed(tracks) if t.get("videoId") == test_video), None)
+              if added_item and added_item.get("setVideoId"):
+                  yt.remove_playlist_items(playlistId=target_pid, videos=[{
+                      "videoId": test_video,
+                      "setVideoId": added_item["setVideoId"]
+                  }])
+                  print("[✓] Cleaned up test item successfully.")
+          except Exception as e:
+              print(f"\n[!] MUTATION FAILED: {e}")
+              if "401" in str(e):
+                  print("    -> YouTube explicitly blocked the edit. You do not own this playlist under this authenticated profile.")
+          EOF
