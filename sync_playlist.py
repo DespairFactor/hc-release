@@ -57,10 +57,28 @@ def generate_sapisid_hash(sapisid: str, origin: str = "https://music.youtube.com
     return f"SAPISIDHASH {now_ts}_{digest}"
 
 
+class CustomBrowserAuthProvider:
+    """Implements the interface ytmusicapi expects on self.auth."""
+    def __init__(self, headers: dict, sapisid: str, origin: str):
+        self.base_headers = headers
+        self.sapisid = sapisid
+        self.origin = origin
+
+    def get_headers(self) -> dict:
+        h = dict(self.base_headers)
+        if self.sapisid:
+            h["Authorization"] = generate_sapisid_hash(self.sapisid, self.origin)
+        return h
+
+    def __bool__(self):
+        return True
+
+
 def init_ytmusic() -> YTMusic:
     """
     Initializes YTMusic without passing auth into __init__ to avoid line 113's OAuth sniffer,
-    and directly binds session headers to yt.headers where _send_request extracts them.
+    and attaches a custom auth provider directly to self.auth so _send_request never strips
+    the Authorization header.
     """
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
@@ -89,25 +107,20 @@ def init_ytmusic() -> YTMusic:
     if not cookie_str:
         raise ValueError("Cookie field missing from YTM_OAUTH_JSON.")
 
+    # Extract SAPISID or __Secure-3PAPISID
+    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;]+)", cookie_str)
+    sapisid_val = sapisid_match.group(1).strip() if sapisid_match else None
+
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print("[*] Instantiating YTMusic client and mounting direct session authorization...")
+    print("[*] Instantiating YTMusic client and mounting direct session authorization provider...")
     yt = YTMusic(**kwargs)
     yt.auth_type = AuthType.BROWSER
 
-    # Extract SAPISID or __Secure-3PAPISID to calculate SAPISIDHASH
-    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;]+)", cookie_str)
-    auth_header = None
-    if sapisid_match:
-        sapisid_val = sapisid_match.group(1).strip()
-        auth_header = generate_sapisid_hash(sapisid_val, origin)
-    else:
-        print("[!] Warning: Neither SAPISID nor __Secure-3PAPISID found in cookie string!")
-
-    session_headers = {
+    base_headers = {
         "User-Agent": user_agent,
         "Accept": "*/*",
         "Accept-Encoding": "gzip, deflate",
@@ -117,16 +130,33 @@ def init_ytmusic() -> YTMusic:
         "X-Goog-AuthUser": authuser,
         "Cookie": cookie_str,
     }
-    if auth_header:
-        session_headers["Authorization"] = auth_header
 
-    # ytmusicapi's _send_request prioritizes self.headers
-    yt.headers.update(session_headers)
-    yt._session.headers.update(session_headers)
-    yt._auth_headers = session_headers
-    yt.auth = session_headers
+    # Attach custom auth provider directly to self.auth
+    auth_provider = CustomBrowserAuthProvider(base_headers, sapisid_val, origin)
+    yt.auth = auth_provider
 
-    print(f"[✓] Authenticated session headers successfully mounted into yt.headers (Auth header present: {bool(auth_header)}).")
+    # Also update session and headers dictionary directly
+    active_headers = auth_provider.get_headers()
+    yt.headers.update(active_headers)
+    yt._session.headers.update(active_headers)
+
+    # Monkey-patch _send_request on this instance to ensure Authorization is always injected
+    original_send_request = yt._send_request
+
+    def authenticated_send_request(endpoint: str, body: dict, additional_headers: dict = None):
+        if additional_headers is None:
+            additional_headers = {}
+        if sapisid_val:
+            auth_header = generate_sapisid_hash(sapisid_val, origin)
+            additional_headers["Authorization"] = auth_header
+            additional_headers["X-Origin"] = origin
+            additional_headers["Origin"] = origin
+            additional_headers["Cookie"] = cookie_str
+        return original_send_request(endpoint, body, additional_headers=additional_headers)
+
+    yt._send_request = authenticated_send_request
+
+    print(f"[✓] Dynamic SAPISIDHASH provider mounted (SAPISID available: {bool(sapisid_val)}).")
     return yt
 
 
