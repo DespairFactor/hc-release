@@ -59,8 +59,8 @@ def generate_sapisid_hash(sapisid: str, origin: str = "https://music.youtube.com
 
 def init_ytmusic() -> YTMusic:
     """
-    Initializes YTMusic without passing auth into __init__ to avoid line 113's OAuth sniffer.
-    Mounts browser session headers, cookies, and calculated SAPISIDHASH directly.
+    Initializes YTMusic without passing auth into __init__ to avoid line 113's OAuth sniffer,
+    and directly binds session headers to yt.headers where _send_request extracts them.
     """
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
@@ -70,7 +70,6 @@ def init_ytmusic() -> YTMusic:
     except Exception as e:
         raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
 
-    # Extract required values case-insensitively
     cookie_str = ""
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
     origin = "https://music.youtube.com"
@@ -90,7 +89,6 @@ def init_ytmusic() -> YTMusic:
     if not cookie_str:
         raise ValueError("Cookie field missing from YTM_OAUTH_JSON.")
 
-    # 1. Instantiate clean instance with NO auth argument (cannot trigger YTMusicUserError)
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
@@ -98,18 +96,17 @@ def init_ytmusic() -> YTMusic:
 
     print("[*] Instantiating YTMusic client and mounting direct session authorization...")
     yt = YTMusic(**kwargs)
-
-    # 2. Set internal auth flag directly so self._check_auth() passes
     yt.auth_type = AuthType.BROWSER
 
-    # 3. Calculate rolling SAPISIDHASH authorization header
-    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)", cookie_str)
+    # Extract SAPISID or __Secure-3PAPISID to calculate SAPISIDHASH
+    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;]+)", cookie_str)
     auth_header = None
     if sapisid_match:
         sapisid_val = sapisid_match.group(1).strip()
         auth_header = generate_sapisid_hash(sapisid_val, origin)
+    else:
+        print("[!] Warning: Neither SAPISID nor __Secure-3PAPISID found in cookie string!")
 
-    # 4. Construct session headers and mount onto requests session and internal caches
     session_headers = {
         "User-Agent": user_agent,
         "Accept": "*/*",
@@ -123,12 +120,13 @@ def init_ytmusic() -> YTMusic:
     if auth_header:
         session_headers["Authorization"] = auth_header
 
+    # ytmusicapi's _send_request prioritizes self.headers
+    yt.headers.update(session_headers)
     yt._session.headers.update(session_headers)
     yt._auth_headers = session_headers
-    if hasattr(yt, "auth_headers"):
-        yt.auth_headers = session_headers
+    yt.auth = session_headers
 
-    print("[✓] Authenticated session headers successfully mounted.")
+    print(f"[✓] Authenticated session headers successfully mounted into yt.headers (Auth header present: {bool(auth_header)}).")
     return yt
 
 
