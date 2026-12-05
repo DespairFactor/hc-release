@@ -42,38 +42,54 @@ NOISE_TOKENS = [
 
 
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic using raw multiline HTTP headers to bypass OAuth checks."""
+    """Initializes YTMusic using properly formatted JSON string matching auth_parse expectations."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    content = OAUTH_CONTENT.strip()
+    try:
+        raw_data = json.loads(OAUTH_CONTENT)
+    except Exception as e:
+        raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
 
-    # If payload is JSON, convert into raw HTTP header lines
-    if content.startswith("{"):
-        try:
-            data = json.loads(content)
-            lines = []
-            for k, v in data.items():
-                if k.lower() in ["scope", "access_token", "refresh_token", "token_type", "expires_in"]:
-                    continue
-                lines.append(f"{k}: {v}")
-            # Ensure origin/x-origin exists for SAPISID hash generation
-            if not any(line.lower().startswith("x-origin:") or line.lower().startswith("origin:") for line in lines):
-                lines.append("x-origin: https://music.youtube.com")
-            headers_payload = "\n".join(lines)
-        except Exception:
-            headers_payload = content
-    else:
-        headers_payload = content
+    # Extract required values case-insensitively
+    cookie_val = ""
+    ua_val = ""
+    authuser_val = "0"
+    origin_val = "https://music.youtube.com"
+
+    for k, v in raw_data.items():
+        k_lower = k.lower().strip()
+        if k_lower == "cookie":
+            cookie_val = v
+        elif k_lower == "user-agent":
+            ua_val = v
+        elif k_lower in ("x-goog-authuser", "authuser"):
+            authuser_val = str(v)
+        elif k_lower in ("origin", "x-origin"):
+            origin_val = v
+
+    if not cookie_val:
+        raise ValueError("Cookie field missing from YTM_OAUTH_JSON.")
+    if not ua_val:
+        ua_val = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
+
+    # ytmusicapi/auth/auth_parse.py explicitly requires these exact PascalCase keys
+    auth_dict = {
+        "User-Agent": ua_val,
+        "Cookie": cookie_val,
+        "X-Origin": origin_val,
+        "X-Goog-AuthUser": authuser_val,
+        "Content-Type": "application/json"
+    }
 
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print("[*] Initializing YTMusic via raw browser header block...")
-    # Passing a multiline string directly triggers setup_raw_headers in ytmusicapi
-    yt = YTMusic(auth=headers_payload, **kwargs)
+    print("[*] Initializing YTMusic client with canonicalized JSON...")
+    # Pass as a serialized JSON string so parse_auth_str accepts it without touching the filesystem
+    yt = YTMusic(auth=json.dumps(auth_dict), **kwargs)
 
     # Verify session via library playlists
     try:
