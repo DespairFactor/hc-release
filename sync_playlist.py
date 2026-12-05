@@ -4,18 +4,10 @@ import re
 import sys
 import json
 import time
-import hashlib
 import requests
 from difflib import SequenceMatcher
 from typing import List, Set, Tuple, Optional, Dict
 from ytmusicapi import YTMusic
-try:
-    from ytmusicapi.constants import AuthType
-except ImportError:
-    # Older ytmusicapi compatibility
-    class AuthType:
-        BROWSER = "browser"
-        OAUTH = "oauth"
 
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
 BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
@@ -49,81 +41,22 @@ NOISE_TOKENS = [
 ]
 
 
-def generate_sapisid_hash(sapisid: str, origin: str = "https://music.youtube.com") -> str:
-    """Generates the rolling SAPISIDHASH token required for authenticated YouTube operations."""
-    now_ts = int(time.time())
-    payload = f"{now_ts} {sapisid} {origin}"
-    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()
-    return f"SAPISIDHASH {now_ts}_{digest}"
-
-
 def init_ytmusic() -> YTMusic:
-    """Initializes YTMusic and directly configures authenticated session headers, bypassing OAuth sniffer."""
+    """Writes the formatted session headers to browser.json and initializes YTMusic."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    try:
-        raw_data = json.loads(OAUTH_CONTENT)
-    except Exception as e:
-        raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
-
-    # Extract required fields case-insensitively
-    cookie_str = ""
-    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
-    origin = "https://music.youtube.com"
-    authuser = "0"
-
-    for k, v in raw_data.items():
-        kl = k.lower().strip()
-        if kl == "cookie":
-            cookie_str = str(v)
-        elif kl == "user-agent":
-            user_agent = str(v)
-        elif kl in ("origin", "x-origin"):
-            origin = str(v)
-        elif kl in ("x-goog-authuser", "authuser"):
-            authuser = str(v)
-
-    if not cookie_str:
-        raise ValueError("Cookie field missing from YTM_OAUTH_JSON.")
-
-    # Extract SAPISID or __Secure-3PAPISID to calculate SAPISIDHASH
-    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)", cookie_str)
-    auth_header = None
-    if sapisid_match:
-        sapisid_val = sapisid_match.group(1).strip()
-        auth_header = generate_sapisid_hash(sapisid_val, origin)
+    session_file = "browser.json"
+    with open(session_file, "w", encoding="utf-8") as f:
+        f.write(OAUTH_CONTENT.strip())
 
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print("[*] Instantiating YTMusic client and mounting direct session authorization...")
-    yt = YTMusic(**kwargs)
-
-    # Directly set internal auth flag to BROWSER so _check_auth() passes
-    yt.auth_type = AuthType.BROWSER
-
-    # Construct the complete headers dictionary
-    session_headers = {
-        "User-Agent": user_agent,
-        "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-        "Origin": origin,
-        "X-Origin": origin,
-        "X-Goog-AuthUser": authuser,
-        "Cookie": cookie_str,
-    }
-    if auth_header:
-        session_headers["Authorization"] = auth_header
-
-    # Apply headers to both the requests session and internal header attributes
-    yt._session.headers.update(session_headers)
-    yt._auth_headers = session_headers
-    if hasattr(yt, "auth_headers"):
-        yt.auth_headers = session_headers
+    print("[*] Initializing YTMusic client from browser.json...")
+    yt = YTMusic(auth=session_file, **kwargs)
 
     # Verify session via library playlists
     try:
