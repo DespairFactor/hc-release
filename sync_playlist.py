@@ -4,18 +4,10 @@ import re
 import sys
 import json
 import time
-import hashlib
 import requests
 from difflib import SequenceMatcher
 from typing import List, Set, Tuple, Optional, Dict
 from ytmusicapi import YTMusic
-
-try:
-    from ytmusicapi.constants import AuthType
-except ImportError:
-    class AuthType:
-        BROWSER = "browser"
-        OAUTH = "oauth"
 
 OAUTH_CONTENT = os.environ.get("YTM_OAUTH_JSON")
 BRAND_USER_ID = os.environ.get("YTM_BRAND_USER_ID", "").strip() or None
@@ -34,7 +26,6 @@ ALLOWED_FLAIRS = [
 STATE_FILE = "state.json"
 USER_AGENT = "reddit-release-sync/1.0"
 
-# Markers indicating a full release package rather than a standalone single
 RELEASE_MARKER_REGEX = re.compile(
     r"\b(?:full\s+album|full\s+ep|full\s+demo|full\s+stream|album|ep|demo|lp|s/t|self\s*titled)\b",
     re.IGNORECASE,
@@ -49,126 +40,38 @@ NOISE_TOKENS = [
 ]
 
 
-def generate_sapisid_hash(sapisid: str, origin: str = "https://music.youtube.com") -> str:
-    """Generates the rolling SAPISIDHASH token required for authenticated YouTube operations."""
-    now_ts = int(time.time())
-    payload = f"{now_ts} {sapisid} {origin}"
-    digest = hashlib.sha1(payload.encode("utf-8")).hexdigest()
-    return f"SAPISIDHASH {now_ts}_{digest}"
-
-
-class CustomBrowserAuthProvider:
-    """Implements the interface ytmusicapi expects on self.auth."""
-    def __init__(self, headers: dict, sapisid: str, origin: str):
-        self.base_headers = headers
-        self.sapisid = sapisid
-        self.origin = origin
-
-    def get_headers(self) -> dict:
-        h = dict(self.base_headers)
-        if self.sapisid:
-            h["Authorization"] = generate_sapisid_hash(self.sapisid, self.origin)
-        return h
-
-    def __bool__(self):
-        return True
-
-
 def init_ytmusic() -> YTMusic:
-    """
-    Initializes YTMusic without passing auth into __init__ to avoid line 113's OAuth sniffer,
-    and attaches a custom auth provider directly to self.auth so _send_request never strips
-    the Authorization header.
-    """
+    """Initializes YTMusic using standard browser.json configuration."""
     if not OAUTH_CONTENT:
         raise ValueError("Missing YTM_OAUTH_JSON secret.")
 
-    try:
-        raw_data = json.loads(OAUTH_CONTENT)
-    except Exception as e:
-        raise ValueError(f"YTM_OAUTH_JSON is invalid JSON: {e}")
-
-    cookie_str = ""
-    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:88.0) Gecko/20100101 Firefox/88.0"
-    origin = "https://music.youtube.com"
-    authuser = "0"
-
-    for k, v in raw_data.items():
-        kl = k.lower().strip()
-        if kl == "cookie":
-            cookie_str = str(v)
-        elif kl == "user-agent":
-            user_agent = str(v)
-        elif kl in ("origin", "x-origin"):
-            origin = str(v)
-        elif kl in ("x-goog-authuser", "authuser"):
-            authuser = str(v)
-
-    if not cookie_str:
-        raise ValueError("Cookie field missing from YTM_OAUTH_JSON.")
-
-    # Extract SAPISID or __Secure-3PAPISID
-    sapisid_match = re.search(r"(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID|__Secure-1PAPISID)=([^;]+)", cookie_str)
-    sapisid_val = sapisid_match.group(1).strip() if sapisid_match else None
+    session_file = "browser.json"
+    with open(session_file, "w", encoding="utf-8") as f:
+        f.write(OAUTH_CONTENT.strip())
 
     kwargs = {}
     if BRAND_USER_ID:
         print(f"[*] Binding user context: {BRAND_USER_ID}")
         kwargs["user"] = BRAND_USER_ID
 
-    print("[*] Instantiating YTMusic client and mounting direct session authorization provider...")
-    yt = YTMusic(**kwargs)
-    yt.auth_type = AuthType.BROWSER
+    print("[*] Initializing YTMusic client from browser.json...")
+    yt = YTMusic(session_file, **kwargs)
 
-    base_headers = {
-        "User-Agent": user_agent,
-        "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate",
-        "Content-Type": "application/json",
-        "Origin": origin,
-        "X-Origin": origin,
-        "X-Goog-AuthUser": authuser,
-        "Cookie": cookie_str,
-    }
+    # Verify session via library playlists
+    try:
+        test_library = yt.get_library_playlists(limit=5)
+        print(f"[✓] Session verified (Library accessible, found {len(test_library)} sample playlist(s)).")
+    except Exception as e:
+        raise RuntimeError(
+            f"YouTube rejected session credentials: {e}\n"
+            "Ensure YTM_OAUTH_JSON contains unexpired headers captured from music.youtube.com "
+            "while logged into the correct channel."
+        )
 
-    # Attach custom auth provider directly to self.auth
-    auth_provider = CustomBrowserAuthProvider(base_headers, sapisid_val, origin)
-    yt.auth = auth_provider
-
-    # Also update session and headers dictionary directly
-    active_headers = auth_provider.get_headers()
-    yt.headers.update(active_headers)
-    yt._session.headers.update(active_headers)
-
-    # Monkey-patch _send_request cleanly matching its exact 2-argument signature: (endpoint, body)
-    original_send_request = yt._send_request
-
-    def authenticated_send_request(endpoint: str, body: dict):
-        if sapisid_val:
-            auth_header = generate_sapisid_hash(sapisid_val, origin)
-            yt.headers["Authorization"] = auth_header
-            yt.headers["X-Origin"] = origin
-            yt.headers["Origin"] = origin
-            yt.headers["Cookie"] = cookie_str
-            yt._session.headers.update({
-                "Authorization": auth_header,
-                "X-Origin": origin,
-                "Origin": origin,
-                "Cookie": cookie_str
-            })
-        return original_send_request(endpoint, body)
-
-    yt._send_request = authenticated_send_request
-
-    print(f"[✓] Dynamic SAPISIDHASH provider mounted (SAPISID available: {bool(sapisid_val)}).")
     return yt
 
 
 def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
-    """
-    Reads processed post IDs, track insertion timestamps, and the target playlist ID.
-    Returns: (processed_ids_set, track_added_dates_dict, target_playlist_id)
-    """
     processed_ids = set()
     track_added_dates = {}
     playlist_id = None
@@ -187,7 +90,6 @@ def load_state() -> Tuple[Set[str], Dict[str, int], Optional[str]]:
 
 
 def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playlist_id: str):
-    """Saves updated post IDs, track timestamps, and persistent playlist ID."""
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -201,10 +103,6 @@ def save_state(processed_ids: Set[str], track_added_dates: Dict[str, int], playl
 
 
 def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: Optional[str]) -> str:
-    """
-    Returns an existing verified playlist ID, or creates a new one and returns its ID.
-    Validates write permissions before accepting candidate_id.
-    """
     candidate_id = configured_id or state_id
 
     if candidate_id:
@@ -212,7 +110,6 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
             pl_info = yt.get_playlist(candidate_id, limit=1)
             title = pl_info.get("title", "Untitled")
 
-            # Test write access with a temporary track insert/delete
             test_vid = "dQw4w9WgXcQ"
             yt.add_playlist_items(playlistId=candidate_id, videoIds=[test_vid], duplicates=True)
             
@@ -245,19 +142,15 @@ def get_or_create_playlist(yt: YTMusic, configured_id: Optional[str], state_id: 
 
 
 def is_target_music_post(title: str, flair: Optional[str] = None) -> bool:
-    """Verifies that the post matches the target criteria."""
     title_lower = title.strip().lower()
-
     if ALLOWED_FLAIRS:
         flair_lower = (flair or "").lower().strip()
         if not any(f in flair_lower for f in ALLOWED_FLAIRS):
             return False
-
     return title_lower.startswith(TITLE_PREFIX)
 
 
 def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, str, str]]:
-    """Fetches user submissions via Arctic Shift's official /api/posts/search endpoint."""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -281,7 +174,6 @@ def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, 
             try:
                 resp = requests.get(url, headers=headers, timeout=30)
                 text = resp.text.strip()
-
                 if resp.status_code == 200 and text.startswith(("{", "[")):
                     data = resp.json()
                     break
@@ -326,10 +218,7 @@ def fetch_user_posts(username: str, processed_ids: Set[str]) -> List[Tuple[str, 
     return posts
 
 
-# ------------------ HIGH-PRECISION MATCH SCORING ------------------
-
 def clean_text(text: str) -> str:
-    """Normalizes string for comparison: strips noise tokens, years, punctuation, and extra spaces."""
     s = text.lower()
     s = re.sub(r"\b(19\d\d|20\d\d)\b", "", s)
     for token in NOISE_TOKENS:
@@ -339,7 +228,6 @@ def clean_text(text: str) -> str:
 
 
 def similarity_ratio(a: str, b: str) -> float:
-    """Computes sequence similarity with strict safeguards against short substring leaks."""
     c_a, c_b = clean_text(a), clean_text(b)
     if not c_a or not c_b:
         return 0.0
@@ -359,7 +247,6 @@ def similarity_ratio(a: str, b: str) -> float:
 
 
 def split_artist_title(raw_str: str) -> Tuple[str, str]:
-    """Splits 'Artist - Title' string into separate components."""
     parts = re.split(r"\s*[-–—]\s*", raw_str, maxsplit=1)
     if len(parts) == 2:
         return parts[0].strip(), parts[1].strip()
@@ -367,7 +254,6 @@ def split_artist_title(raw_str: str) -> Tuple[str, str]:
 
 
 def parse_duration_seconds(duration_str: Optional[str]) -> int:
-    """Converts duration strings like '32:15' or '1:02:10' into total seconds."""
     if not duration_str:
         return 0
     parts = duration_str.strip().split(":")
@@ -388,7 +274,6 @@ def score_candidate(
     candidate_title: str,
     is_self_titled: bool = False
 ) -> Tuple[float, float]:
-    """Returns strict (artist_score, title_score) from 0.0 to 1.0."""
     best_artist_score = 0.0
     for cand_art in candidate_artists:
         score = similarity_ratio(expected_artist, cand_art)
@@ -410,7 +295,6 @@ def score_candidate(
 
 
 def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
-    """Parses lines into release entries with self-titled and format awareness."""
     entries = []
     line_pattern = re.compile(
         r"^(?:[\d]+[\.\)]|\*|\-|\•)?\s*(?P<content>[^-\n\r]+?\s*[-–—]\s*[^-\n\r]+?)$",
@@ -476,7 +360,6 @@ def parse_release_entries(raw_text: str) -> List[Dict[str, any]]:
 
 
 def get_current_playlist_tracks(yt: YTMusic, playlist_id: str) -> List[Dict[str, str]]:
-    """Fetches all items in the playlist with their videoId and setVideoId."""
     tracks = []
     try:
         playlist = yt.get_playlist(playlist_id, limit=None)
@@ -496,7 +379,6 @@ def purge_expired_tracks(
     current_tracks: List[Dict[str, str]],
     track_added_dates: Dict[str, int],
 ) -> List[Dict[str, str]]:
-    """Identifies and removes tracks that have been in the playlist for >= 365 days."""
     now = int(time.time())
     to_remove = []
 
@@ -529,7 +411,6 @@ def purge_expired_tracks(
 
 
 def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """Last resort: searches specifically for a full-album stream video upload (>= 10 min)."""
     target_artist = entry["artist"]
     target_title = entry["title"]
     year = entry.get("year", "")
@@ -580,13 +461,6 @@ def resolve_full_stream_video(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
 
 
 def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """
-    Resolution hierarchy:
-      1. Official album multi-track unpacking (OLAK5uy_...)
-      2. Multi-track community playlists (2-30 tracks, strict artist match)
-      3. Standalone individual song/video resolution
-      4. Single continuous full-album stream video (ONLY if individual songs are missing)
-    """
     target_artist = entry["artist"]
     target_title = entry["title"]
     year = entry.get("year", "")
@@ -611,7 +485,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
             seen_q.add(q)
             deduped_queries.append(q)
 
-    # 1. Search official albums
+    # 1. Official albums
     for q in deduped_queries:
         try:
             album_results = yt.search(query=q, filter="albums", limit=6)
@@ -635,7 +509,7 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         except Exception as e:
             print(f"    [!] Album lookup exception for '{q}': {e}")
 
-    # 2. Search multi-track playlists with strict track-level artist validation
+    # 2. Multi-track playlists
     for q in deduped_queries:
         try:
             playlist_results = yt.search(query=q, filter="playlists", limit=5)
@@ -675,19 +549,18 @@ def resolve_release_tracks(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
         except Exception as e:
             print(f"    [!] Playlist search exception for '{q}': {e}")
 
-    # 3. Individual track fallback
+    # 3. Individual song fallback
     print(f"    [-] No multi-track album/playlist found for '{entry['query']}'. Attempting individual song resolution...")
     song_vids = resolve_single_track(yt, entry)
     if song_vids:
         return song_vids
 
-    # 4. Last resort: Full album stream video
+    # 4. Stream fallback
     print(f"    [-] No individual songs matched. Checking for full-stream upload as last resort...")
     return resolve_full_stream_video(yt, entry)
 
 
 def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
-    """Validates single song matches against artist and track title before accepting."""
     query = entry["query"]
     target_artist = entry["artist"]
     target_title = entry["title"]
@@ -729,8 +602,6 @@ def resolve_single_track(yt: YTMusic, entry: Dict[str, any]) -> List[str]:
     return []
 
 
-# ------------------ MAIN PIPELINE ------------------
-
 def main():
     processed_ids, track_added_dates, state_playlist_id = load_state()
     configured_playlist_id = os.environ.get("YTM_PLAYLIST_ID", "").strip() or None
@@ -739,10 +610,7 @@ def main():
 
     yt = init_ytmusic()
 
-    # 1. Resolve or create target playlist
     active_playlist_id = get_or_create_playlist(yt, configured_playlist_id, state_playlist_id)
-
-    # 2. Fetch current playlist state
     current_tracks = get_current_playlist_tracks(yt, active_playlist_id)
     print(f"[*] Base playlist contains {len(current_tracks)} tracks.")
 
@@ -752,11 +620,9 @@ def main():
         if vid not in track_added_dates:
             track_added_dates[vid] = now
 
-    # 3. Evict tracks older than 365 days
     current_tracks = purge_expired_tracks(yt, active_playlist_id, current_tracks, track_added_dates)
     existing_video_ids = {t["videoId"] for t in current_tracks}
 
-    # 4. Collect posts to process
     posts_to_process = []
     if raw_text:
         posts_to_process.append(("manual_text", "Manual Input", raw_text))
@@ -783,7 +649,6 @@ def main():
         return
 
     print(f"[*] Found {len(posts_to_process)} qualifying post(s) to process.")
-
     new_vids_total = []
 
     for post_id, title, selftext in posts_to_process:
@@ -816,7 +681,6 @@ def main():
         if post_id != "manual_text":
             processed_ids.add(post_id)
 
-    # 5. Append new tracks in batches of 40
     if new_vids_total:
         print(f"\n[*] Appending {len(new_vids_total)} total track(s) to playlist {active_playlist_id}...")
         batch_size = 40
